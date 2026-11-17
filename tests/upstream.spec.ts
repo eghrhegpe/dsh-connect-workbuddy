@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WorkBuddyCredential } from '../src/auth.ts'
-import type { WorkBuddyWireIdentity } from '../src/upstream.ts'
+import type { WorkBuddyUpstreamModel, WorkBuddyWireIdentity } from '../src/upstream.ts'
 import {
   WorkBuddyUpstreamClient,
   WORKBUDDY_FALLBACK_SYSTEM_PROMPT,
   classifyUpstreamError,
   declaredTools,
+  deriveStableConversationId,
+  conversationIdFromSessionId,
   parseCreditMultiplier,
   parseReasoning,
   parseUpstreamErrorDetail,
@@ -16,6 +18,7 @@ import {
   globalBase,
   isUndecodablePolicyBody,
   selectCliModels,
+  mergeModelRosters,
 } from '../src/upstream.ts'
 
 const POLICY_REJECT_BODY = JSON.stringify({
@@ -764,7 +767,13 @@ describe('WorkBuddyUpstreamClient.fetchModels', () => {
     }
   }
 
-  /** Run fetchModels against a stubbed upstream; return the URL it called. */
+  /**
+   * Run fetchModels against a stubbed upstream; return the URL it called.
+   *
+   * A global account now reads the document TWICE (once per client channel,
+   * see `mergeModelRosters`), so the call count is asserted per region rather
+   * than pinned to 1.
+   */
   async function fetchModelsUrl(domain: string): Promise<string> {
     const urls: string[] = []
     vi.stubGlobal('fetch', async (url: string) => {
@@ -784,7 +793,8 @@ describe('WorkBuddyUpstreamClient.fetchModels', () => {
     })
     const models = await new WorkBuddyUpstreamClient().fetchModels(credential(domain))
     expect(models.map(model => model.id)).toEqual(['glm-5.3'])
-    expect(urls).toHaveLength(1)
+    const isGlobal = /(?:^|\.)codebuddy\.ai$|(?:^|\.)workbuddy\.ai$/.test(domain)
+    expect(urls).toHaveLength(isGlobal ? 2 : 1)
     const url = urls[0]
     if (url === undefined) throw new Error('fetchModels performed no upstream request')
     return url
@@ -814,10 +824,96 @@ describe('WorkBuddyUpstreamClient.fetchModels', () => {
       .toBe('https://www.codebuddy.ai/v3/config')
   })
 
-  it('sends the app product identity on the global config request', async () => {
-    const seen: Record<string, string> = {}
+  it('reads the global document as the CLI channel and as the app channel', async () => {
+    // Regression for the missing free `deepseek-v4.1-flash` row. The global
+    // `/v3/config` answers a different roster per client channel and neither is
+    // a superset: the app document has `hy4free`/`hy4std`/`max-model` and the
+    // image model, the CLI document has `deepseek-v4.1-flash` and seven other
+    // chat models. Reading only one of them hid rows the plugin could actually
+    // chat with (that model answers HTTP 200 over this plugin's own chat path).
+    const seen: Record<string, string>[] = []
     vi.stubGlobal('fetch', async (_url: string, init: { headers: Record<string, string> }) => {
-      Object.assign(seen, init.headers)
+      seen.push(init.headers)
+      const isCli = init.headers['User-Agent'] === 'CLI/2.63.2 CodeBuddy/2.63.2'
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          msg: 'OK',
+          data: isCli
+            ? {
+                models: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.00' }],
+                agents: [{ name: 'cli', models: ['deepseek-v4.1-flash'] }],
+              }
+            : {
+                models: [
+                  { id: 'deepseek-v4.1-flash-sg', name: 'Deepseek-V4.1-Flash', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.11' },
+                  { id: 'hy4free', name: 'Hy4', maxInputTokens: 1_000_000, maxOutputTokens: 64_000, credits: 'x0.00' },
+                ],
+                agents: [{ name: 'cli', models: ['deepseek-v4.1-flash-sg', 'hy4free'] }],
+              },
+        }),
+      } as unknown as Response
+    })
+    const models = await new WorkBuddyUpstreamClient().fetchModels(credential('www.workbuddy.ai'))
+    expect(seen).toHaveLength(2)
+    expect(seen.map(headers => headers['User-Agent'])).toEqual([
+      'CLI/2.63.2 CodeBuddy/2.63.2',
+      'WorkBuddy/5.8.3',
+    ])
+    // P1 统一的是**客户端**身份（chat / image / billing），不包含这条元数据读：
+    // `/v3/config` 的字节是逐条实测过的，改动它只增加变量、不带来收益。
+    for (const headers of seen) expect(headers['X-Product']).toBe('SaaS')
+    // The CLI document is primary, so it leads; the app-only row is appended.
+    expect(models.map(model => model.id)).toEqual(['deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg', 'hy4free'])
+    expect(models[0]?.creditMultiplier).toBe(0)
+  })
+
+  it('keeps the CLI roster when the app document read fails', async () => {
+    const fallbacks: string[] = []
+    let calls = 0
+    vi.stubGlobal('fetch', async () => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            code: 0,
+            msg: 'OK',
+            data: {
+              models: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.00' }],
+              agents: [{ name: 'cli', models: ['deepseek-v4.1-flash'] }],
+            },
+          }),
+        } as unknown as Response
+      }
+      return {
+        ok: false,
+        status: 502,
+        text: async () => JSON.stringify({ code: 50000, msg: 'bad gateway' }),
+      } as unknown as Response
+    })
+    const client = new WorkBuddyUpstreamClient(message => { fallbacks.push(message) })
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    expect(models.map(model => model.id)).toEqual(['deepseek-v4.1-flash'])
+    expect(fallbacks).toHaveLength(1)
+    expect(fallbacks[0]).toContain('using the CLI document only')
+  })
+
+  it('falls back to the app document when the CLI read fails', async () => {
+    const fallbacks: string[] = []
+    let calls = 0
+    vi.stubGlobal('fetch', async () => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 502,
+          text: async () => JSON.stringify({ code: 50000, msg: 'bad gateway' }),
+        } as unknown as Response
+      }
       return {
         ok: true,
         status: 200,
@@ -825,21 +921,46 @@ describe('WorkBuddyUpstreamClient.fetchModels', () => {
           code: 0,
           msg: 'OK',
           data: {
-            models: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.00' }],
-            agents: [{ name: 'cli', models: ['deepseek-v4.1-flash'] }],
+            models: [{ id: 'hy4free', name: 'Hy4', maxInputTokens: 1_000_000, maxOutputTokens: 64_000, credits: 'x0.00' }],
+            agents: [{ name: 'cli', models: ['hy4free'] }],
+          },
+        }),
+      } as unknown as Response
+    })
+    const client = new WorkBuddyUpstreamClient(message => { fallbacks.push(message) })
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    expect(models.map(model => model.id)).toEqual(['hy4free'])
+    expect(fallbacks).toHaveLength(1)
+    expect(fallbacks[0]).toContain('using the app document only')
+  })
+
+  it('prefers the CLI document for an id both documents publish', async () => {
+    // The two global documents disagree on price for shared ids — measured on a
+    // real account 2026-11-06: `deepseek-v4.1-flash-sg` is `x0.11` on the app
+    // document and `x0.03` on the CLI one. The CLI figure must win, because the
+    // plugin CHATS as the CLI agent and that is the document the request is
+    // settled against. Without this assertion the merge order could be flipped
+    // and every test would still pass.
+    vi.stubGlobal('fetch', async (_url: string, init: { headers: Record<string, string> }) => {
+      const isCli = init.headers['User-Agent'] === 'CLI/2.63.2 CodeBuddy/2.63.2'
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          msg: 'OK',
+          data: {
+            models: [isCli
+              ? { id: 'deepseek-v4.1-flash-sg', name: 'DS', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.03' }
+              : { id: 'deepseek-v4.1-flash-sg', name: 'DS', maxInputTokens: 1_000_000, maxOutputTokens: 128_000, credits: 'x0.11' }],
+            agents: [{ name: 'cli', models: ['deepseek-v4.1-flash-sg'] }],
           },
         }),
       } as unknown as Response
     })
     const models = await new WorkBuddyUpstreamClient().fetchModels(credential('www.workbuddy.ai'))
-    // The CLI user agent returns a 35-model roster without this model; only the
-    // app channel's document carries the account's real chat list.
-    expect(seen['User-Agent']).toBe('WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0')
-    // P1 统一的是**客户端**身份（chat / image / billing），不包含这条元数据读：
-    // `/v3/config` 的字节是逐条实测过的，改动它只增加变量、不带来收益。
-    expect(seen['X-Product']).toBe('SaaS')
-    expect(models.map(model => model.id)).toEqual(['deepseek-v4.1-flash'])
-    expect(models[0]?.creditMultiplier).toBe(0)
+    expect(models).toHaveLength(1)
+    expect(models[0]?.creditMultiplier).toBe(0.03)
   })
 
   it('sends the app product identity on the CN config request', async () => {
@@ -1083,6 +1204,57 @@ describe('WorkBuddyUpstreamClient.fetchModels', () => {
     expect(media).toEqual([])
     expect(fallbacks).toHaveLength(1)
     expect(fallbacks[0]).toContain('/v3/config')
+  })
+
+  it('reads the global MEDIA catalog on the app channel, not the product one', async () => {
+    // `fetchMediaModels` reads the APP document, so on the global gateway it must
+    // use the app channel's User-Agent. It used to use `PRODUCT_UA` everywhere,
+    // and the global gateway answers that composite string with the 39-model
+    // document — which carries `kling-video-v3` but NOT `hy-image-3.5`. The
+    // image tool therefore told an account whose app offers an image model that
+    // "this gateway publishes none".
+    const uas: string[] = []
+    vi.stubGlobal('fetch', async (_url: string, init: { headers: Record<string, string> }) => {
+      uas.push(init.headers['User-Agent'] ?? '')
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          msg: 'OK',
+          data: {
+            models: [
+              { id: 'hy-image-3.5', name: 'HY Image', maxInputTokens: 1_000_000, maxOutputTokens: 64_000, tags: ['text-to-image'] },
+            ],
+            agents: [{ name: 'cli', models: ['hy-image-3.5'] }],
+          },
+        }),
+      } as unknown as Response
+    })
+    await new WorkBuddyUpstreamClient().fetchMediaModels(credential('www.workbuddy.ai'))
+    expect(uas).toHaveLength(1)
+    expect(uas[0]).toBe('WorkBuddy/5.8.3')
+  })
+
+  it('keeps PRODUCT_UA for the CN media catalog', async () => {
+    // The same rule must NOT change CN: there the composite string is the
+    // richest channel (61 models), so "fixing" it globally would collapse the CN
+    // roster the other way round.
+    const uas: string[] = []
+    vi.stubGlobal('fetch', async (_url: string, init: { headers: Record<string, string> }) => {
+      uas.push(init.headers['User-Agent'] ?? '')
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          msg: 'OK',
+          data: { models: [], agents: [] },
+        }),
+      } as unknown as Response
+    })
+    await new WorkBuddyUpstreamClient().fetchMediaModels(credential('www.codebuddy.cn'))
+    expect(uas[0]).toBe('WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0')
   })
 
   it('does not degrade the media catalog on the international region', async () => {
@@ -1702,6 +1874,324 @@ describe('the conversation-identity triple (issue #66)', () => {
   })
 })
 
+describe('stableConversationId A/B (opt-in, default off)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function credential(): WorkBuddyCredential {
+    return {
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAtMs: 0,
+      domain: 'www.codebuddy.cn',
+      uid: 'u',
+      source: 'desktop',
+      filePath: '/tmp/workbuddy-desktop.info',
+    }
+  }
+
+  /** Capture the headers a chat request with a REAL body went out with. */
+  async function headersFor(
+    bodyJson: string,
+    identity?: WorkBuddyWireIdentity,
+  ): Promise<Record<string, string>> {
+    const seen: Record<string, string> = {}
+    vi.stubGlobal('fetch', async (_url: string, init: { headers: Record<string, string> }) => {
+      Object.assign(seen, init.headers)
+      return new Response('data: [DONE]\n\n', { status: 200 })
+    })
+    await new WorkBuddyUpstreamClient(undefined, identity).chatStream(credential(), bodyJson)
+    return seen
+  }
+
+  const SYS = 'You are a helpful assistant.'
+  /** A chat body whose invariant prefix is model + system + first real user. */
+  function body(firstUser: string, tail: unknown[] = []): string {
+    return JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: firstUser },
+        ...tail,
+      ],
+    })
+  }
+
+  it('reuses ONE X-Conversation-ID across turns of the same conversation prefix', async () => {
+    // The whole point: appended history, tool calls and replies grow every turn
+    // but must NOT change the prefix-derived key. Hashing the full body (or
+    // threading a per-request id) makes this fail — the mutation the guard catches.
+    const first = await headersFor(body('hello'), { stableConversationId: true })
+    const second = await headersFor(body('hello', [
+      { role: 'assistant', content: 'hi' },
+      { role: 'user', content: 'follow up' },
+    ]), { stableConversationId: true })
+    expect(second['X-Conversation-ID']).toBe(first['X-Conversation-ID'])
+    // A well-formed v4-shaped UUID, not a raw hex digest.
+    expect(first['X-Conversation-ID']).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    // Only the conversation id is pinned; the other two stay fresh per request,
+    // matching the official applyGatewayHeaders (Message/Request ids are random).
+    expect(second['X-Conversation-Request-ID']).not.toBe(first['X-Conversation-Request-ID'])
+    expect(second['X-Conversation-Message-ID']).not.toBe(first['X-Conversation-Message-ID'])
+  })
+
+  it('keeps ONE conversation id across a growing N-turn history (monotone prefix)', async () => {
+    // Native WorkBuddy resends the FULL history every turn and the upstream only
+    // misses the new suffix (the monotonic-prefix proof in CACHE-HIT-70-RESEARCH).
+    // Model that: turn k carries every message of turn k-1 plus one more
+    // assistant+user pair. The prefix-derived key must be identical on ALL turns —
+    // deriving it from the whole body, from the growing tail, or from a
+    // per-request id makes turn 2 diverge, which is exactly the cold-prefix
+    // behaviour this A/B is meant to test. This is a property test: it bites on
+    // any N, not just the two-turn case above.
+    const firstUser = 'explain the cache'
+    const history: unknown[] = []
+    const ids: string[] = []
+    for (let turn = 0; turn < 6; turn += 1) {
+      if (turn > 0) {
+        history.push(
+          { role: 'assistant', content: `answer ${turn}` },
+          { role: 'user', content: `follow up ${turn}` },
+        )
+      }
+      const seen = await headersFor(body(firstUser, history), { stableConversationId: true })
+      ids.push(seen['X-Conversation-ID']!)
+    }
+    // Six different bodies, ONE prefix-derived key.
+    expect(new Set(ids).size).toBe(1)
+    expect(ids[0]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+  })
+
+  it('derives a DIFFERENT id for a different first real user (no over-sharing)', async () => {
+    const a = await headersFor(body('hello'), { stableConversationId: true })
+    const b = await headersFor(body('a different question'), { stableConversationId: true })
+    expect(b['X-Conversation-ID']).not.toBe(a['X-Conversation-ID'])
+  })
+
+  it('ignores harness-injected context blocks when picking the first real user', async () => {
+    // The harness appends a "Current runtime context." user block on most turns;
+    // using it as the first user would make the id change every turn and defeat
+    // the whole point. It must be skipped, so two turns sharing one real question
+    // share one conversation id.
+    const a = await headersFor(body('hello'), { stableConversationId: true })
+    const withInjected = JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: 'Current runtime context. sampled at a new time' },
+        { role: 'user', content: 'hello' },
+      ],
+    })
+    const b = await headersFor(withInjected, { stableConversationId: true })
+    expect(b['X-Conversation-ID']).toBe(a['X-Conversation-ID'])
+  })
+
+  it('stays fresh per request when the flag is OFF (default path unchanged)', async () => {
+    // Default off: derive never runs and chatHeaders receives undefined, so the
+    // default request-construction path is unchanged relative to the baseline.
+    // Mutation: flipping the schema default to true turns this red.
+    const first = await headersFor(body('hello'))
+    const second = await headersFor(body('hello'))
+    expect(second['X-Conversation-ID']).not.toBe(first['X-Conversation-ID'])
+  })
+
+  it('returns undefined for a body the derivation cannot use, so the caller falls back', () => {
+    expect(deriveStableConversationId('not json')).toBeUndefined()
+    expect(deriveStableConversationId('{}')).toBeUndefined()
+    expect(deriveStableConversationId(JSON.stringify({ model: 'hy4free', messages: [] }))).toBeUndefined()
+    expect(deriveStableConversationId(JSON.stringify({ model: 'hy4free', messages: [
+      { role: 'user', content: 'no system' },
+    ] }))).toBeUndefined()
+  })
+
+  // ---------------------------------------------------------------------------
+  // C2 edge cases: encoding, multimodal content, purity and route-A limits.
+  // These are the guards the offline validation plan asks for. Each one bites
+  // on the pre-C2 implementation (NUL-join + textOfContent dropping non-text
+  // parts) or on an obvious mutation of the canonical encoder.
+  // ---------------------------------------------------------------------------
+
+  it('encodes the tuple unambiguously: an embedded U+0000 cannot collide two bodies', () => {
+    // Old `model\0system\0user` join maps both of these distinct tuples to the
+    // SAME byte string `hy4free\0a\0b\0c`. The JSON-array encoding keeps them apart.
+    const a = deriveStableConversationId(JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: 'a\u0000b' },
+        { role: 'user', content: 'c' },
+      ],
+    }))
+    const b = deriveStableConversationId(JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: 'a' },
+        { role: 'user', content: 'b\u0000c' },
+      ],
+    }))
+    expect(a).toBeDefined()
+    expect(b).toBeDefined()
+    expect(a).not.toBe(b)
+  })
+
+  it('derives a STABLE key for a pure-image first user (no silent random fallback)', () => {
+    // textOfContent used to drop the image part entirely -> '' -> undefined ->
+    // random id. The canonical FULL-content key keeps the image, so the key is
+    // defined and reproducible instead of falling back per request.
+    const imageBody = (url: string): string => JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url } }] },
+      ],
+    })
+    const a = deriveStableConversationId(imageBody('data:image/png;base64,AAAA'))
+    const b = deriveStableConversationId(imageBody('data:image/png;base64,AAAA'))
+    expect(a).toBeDefined()
+    expect(a).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(a).toBe(b)
+  })
+
+  it('distinguishes two first-user bodies that differ ONLY in their image bytes', () => {
+    const imageBody = (url: string): string => JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url } }] },
+      ],
+    })
+    const a = deriveStableConversationId(imageBody('data:image/png;base64,AAAA'))
+    const b = deriveStableConversationId(imageBody('data:image/png;base64,BBBB'))
+    expect(a).toBeDefined()
+    expect(b).toBeDefined()
+    expect(a).not.toBe(b)
+  })
+
+  it('canonicalizes object key ORDER so equivalent content yields one key', () => {
+    const partA = { type: 'text', text: 'hello' }
+    const partB = { text: 'hello', type: 'text' } // same values, different key order
+    const make = (part: unknown): string => JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: [part] },
+      ],
+    })
+    const a = deriveStableConversationId(make(partA))
+    const b = deriveStableConversationId(make(partB))
+    expect(a).toBeDefined()
+    expect(a).toBe(b)
+  })
+
+  it('strips the per-request ACP marker number from an array-shaped first user', () => {
+    // The leading <acp ...>mNNNNN</acp> tag carries a per-request message
+    // number; two turns must still share one key after it is removed.
+    const tagged = (n: number): string => JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: [{ type: 'text', text: `<acp tokens="2.1K" type="text">m${n}</acp> hello` }] },
+      ],
+    })
+    const a = deriveStableConversationId(tagged(1))
+    const b = deriveStableConversationId(tagged(2))
+    expect(a).toBeDefined()
+    expect(a).toBe(b)
+  })
+
+  it('is a PURE function: interleaved calls do not leak a "last session" state', () => {
+    const a1 = deriveStableConversationId(body('hello'))
+    const b = deriveStableConversationId(body('a different question'))
+    const a2 = deriveStableConversationId(body('hello'))
+    expect(a1).toBe(a2)
+    expect(a1).not.toBe(b)
+  })
+
+  it('documents route-A limits: model switch / first-question edit CHANGE the key', () => {
+    // This is NOT a whole-session-stable id. Changing an invariant prefix field
+    // (the model or the first real user) changes the affinity key by design.
+    const base = deriveStableConversationId(body('hello'))
+    const otherModel = deriveStableConversationId(JSON.stringify({
+      model: 'hy4-preview',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: 'hello' },
+      ],
+    }))
+    const otherFirstUser = deriveStableConversationId(body('a different question'))
+    expect(base).toBeDefined()
+    expect(otherModel).not.toBe(base)
+    expect(otherFirstUser).not.toBe(base)
+  })
+
+  it('two INDEPENDENT sessions with an identical prefix SHARE one key (route A)', () => {
+    // Known limitation, deliberately asserted rather than hidden: the key is
+    // derived from the request body alone, so it cannot tell two sessions with
+    // byte-identical prefixes apart. No session-isolation claim is made.
+    const a = deriveStableConversationId(body('hello'))
+    const b = deriveStableConversationId(body('hello'))
+    expect(a).toBeDefined()
+    expect(a).toBe(b)
+  })
+
+  it('rejects an empty canonical content (e.g. an empty parts array) instead of hashing nothing', () => {
+    const empty = deriveStableConversationId(JSON.stringify({
+      model: 'hy4free',
+      messages: [
+        { role: 'system', content: SYS },
+        { role: 'user', content: [] },
+      ],
+    }))
+    expect(empty).toBeUndefined()
+  })
+})
+
+describe('conversationIdFromSessionId (route B, domain-separated digest)', () => {
+  const V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+  it('is deterministic and v4-shaped for a normal session id', () => {
+    const a = conversationIdFromSessionId('<session-id>')
+    const b = conversationIdFromSessionId('<session-id>')
+    expect(a).toBeDefined()
+    expect(a).toMatch(V4)
+    expect(a).toBe(b)
+  })
+
+  it('never collides with the route-A prefix key for identical text', () => {
+    // Domain separation: the two schemes must not share an affinity bucket even
+    // when fed the exact same bytes. Guards against a literal copy of A's hash.
+    const session = conversationIdFromSessionId('same input')
+    const prefix = deriveStableConversationId(JSON.stringify({
+      model: 'same input',
+      messages: [
+        { role: 'system', content: 'same input' },
+        { role: 'user', content: 'same input' },
+      ],
+    }))
+    expect(session).toBeDefined()
+    expect(prefix).toBeDefined()
+    expect(session).not.toBe(prefix)
+  })
+
+  it('trim surrounding whitespace, but reject empty/oversized input', () => {
+    expect(conversationIdFromSessionId('   <session-id>   ')).toBe(conversationIdFromSessionId('<session-id>'))
+    expect(conversationIdFromSessionId('')).toBeUndefined()
+    expect(conversationIdFromSessionId('   ')).toBeUndefined()
+    expect(conversationIdFromSessionId('x'.repeat(257))).toBeUndefined()
+    expect(conversationIdFromSessionId('x'.repeat(256))).toMatch(V4)
+  })
+
+  it('produces different ids for different sessions (no cross-session reuse)', () => {
+    expect(conversationIdFromSessionId('alpha')).not.toBe(conversationIdFromSessionId('beta'))
+  })
+})
+
 describe('WorkBuddyUpstreamClient.chatStream', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
@@ -1855,5 +2345,126 @@ describe('selectCliModels drops the regional routers, and keeps doing it', () =>
       ['retired-model'],
     )
     expect(roster.map(model => model.id)).toEqual(['hy3', 'retired-model'])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// mergeModelRosters: the two global documents, and the badge they carry.
+// ---------------------------------------------------------------------------
+
+/** A roster row with an optional promotion attached, as `attachPromos` leaves it. */
+function row(id: string, promos?: readonly unknown[]): WorkBuddyUpstreamModel {
+  const base = { id, name: id, contextWindow: 200_000, maxTokens: 8_192 } as unknown as WorkBuddyUpstreamModel
+  return promos === undefined ? base : { ...base, promos } as unknown as WorkBuddyUpstreamModel
+}
+
+describe('mergeModelRosters', () => {
+  it('keeps every id either document publishes, primary first', () => {
+    const merged = mergeModelRosters([row('a'), row('b')], [row('b'), row('c')])
+    expect(merged.map(model => model.id)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('does NOT let the primary document erase a badge only the secondary carries', () => {
+    // THIS IS A REGRESSION, recorded because the code made it invisible.
+    //
+    // The global catalog is now read twice — once as the CLI channel, once as
+    // the app channel — and merged with the CLI roster as PRIMARY. The app
+    // document publishes `modelPromotions`; the CLI document publishes NEITHER
+    // `modelPromotions` nor `modelTiers` (see the `fetchModels` docblock: that
+    // is the very reason both regions read `/v3/config` as the app's identity).
+    //
+    // `attachPromos` hangs a promotion on the MODEL OBJECT, so "which document
+    // won this id" decides "does this row have a badge". A plain id-dedup keeps
+    // the CLI row and throws the app row away — the model is still listed, its
+    // badge is gone. Measured on a real global account: every picker row lost
+    // `夜间折扣` / `订阅优先` / `Exclusive` and the 🌲 load icon while the
+    // `· x0.11` multiplier stayed (that one is parsed out of the NAME, not the
+    // snapshot), which is exactly the shape of this bug.
+    const cli = row('deepseek-v4.1-flash')                        // no promos array in that document
+    const app = row('deepseek-v4.1-flash', [{ id: 'night-discount' }])  // the badge lives here
+    const merged = mergeModelRosters([cli], [app])
+    expect(merged).toHaveLength(1)
+    expect(merged[0]?.promos, 'the merged row lost the app document\'s badge').toEqual([{ id: 'night-discount' }])
+  })
+
+  it('still prefers the primary row for everything the primary actually has', () => {
+    // The fix must not become "the secondary always wins": the CLI document's
+    // prices are the settled ones (the plugin chats as the CLI agent), so a row
+    // both documents carry keeps the primary's non-badge fields.
+    const cli = { id: 'x', name: 'CLI', creditMultiplier: 0.03, contextWindow: 1, maxTokens: 1 } as unknown as WorkBuddyUpstreamModel
+    const app = { id: 'x', name: 'APP', creditMultiplier: 0.11, promos: [{ id: 'p' }], contextWindow: 1, maxTokens: 1 } as unknown as WorkBuddyUpstreamModel
+    const merged = mergeModelRosters([cli], [app])
+    expect(merged[0]?.creditMultiplier).toBe(0.03)
+    expect(merged[0]?.promos).toEqual([{ id: 'p' }])
+  })
+})
+
+describe('the global two-channel read, end to end', () => {
+  /**
+   * The whole point of reading two documents: rows from BOTH survive, and the
+   * badges the app document carries survive too.
+   *
+   * `fetchModels` is exercised through the real merge rather than by calling
+   * `mergeModelRosters` directly, because the regression this guards lived in
+   * the CHOICE of which roster is primary — a detail no unit test of the merge
+   * would have caught on its own.
+   */
+  it('keeps the app document\'s badges on rows the CLI document also lists', async () => {
+    const cliDoc = {
+      code: 0,
+      data: {
+        models: [
+          { id: 'shared-model', name: 'Shared', maxInputTokens: 200_000, maxOutputTokens: 8_192 },
+        ],
+        // The CLI channel publishes NEITHER `modelPromotions` NOR `modelTiers`.
+        agents: [],
+      },
+    }
+    const appDoc = {
+      code: 0,
+      data: {
+        models: [
+          { id: 'shared-model', name: 'Shared', maxInputTokens: 200_000, maxOutputTokens: 8_192 },
+          { id: 'app-only', name: 'AppOnly', maxInputTokens: 200_000, maxOutputTokens: 8_192 },
+        ],
+        modelPromotions: [{
+          id: 'night',
+          badge: { label: '夜间折扣', color: '#009273' },
+          modelIds: ['shared-model'],
+          priority: 50,
+          schedule: { timezone: 'Asia/Shanghai', daily: [{ start: '0:00', end: '23:59' }] },
+        }],
+        agents: [],
+      },
+    }
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (_url: string, init?: { headers?: Record<string, string> }) => {
+      const ua = init?.headers?.['User-Agent'] ?? ''
+      // The CLI channel is the one that carries a `CLI/` segment.
+      calls.push(ua)
+      const body = ua.includes('CLI/') ? cliDoc : appDoc
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(body),
+        json: async () => body,
+      }
+    })
+
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels({
+      accessToken: 't', uid: '', domain: 'workbuddy.ai', accountId: 'a', accountName: 'A',
+    } as unknown as WorkBuddyCredential)
+
+    // Both documents were read, one per channel.
+    expect(calls.filter(ua => ua.includes('CLI/')).length).toBe(1)
+    expect(calls.filter(ua => !ua.includes('CLI/')).length).toBe(1)
+
+    // Rows from both survive...
+    expect(models.map(model => model.id).sort()).toEqual(['app-only', 'shared-model'])
+    // ...and the shared row KEEPS the badge only the app document published.
+    const shared = models.find(model => model.id === 'shared-model')
+    expect(shared?.promos, 'the shared row lost the app document\'s badge').toHaveLength(1)
+    expect(shared?.promos?.[0]?.badge?.label).toBe('夜间折扣')
   })
 })

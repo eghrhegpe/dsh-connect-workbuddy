@@ -17,7 +17,7 @@
  * @module dsh-connect-workbuddy/client/account-selection
  */
 
-import { nextRegionModels, nextRegionPool, regionsMapOf, unwrapVolatileDeep } from '../status-paths.ts'
+import { nextRegionModels, nextRegionPool, regionsMapOf, unwrapVolatileDeep, WORKBUDDY_POLL_INTERVALS_MS, WORKBUDDY_DEFAULT_POLL_INTERVAL_MS } from '../status-paths.ts'
 import type { WorkBuddyWebRegion, WorkBuddyCreditPosition } from '../status-paths.ts'
 
 /**
@@ -79,6 +79,12 @@ export type UpstreamSwitchField =
    * changed.
    */
   | 'channelRejectContinue'
+  /**
+   * Strip every historical thinking block from the request (issue #213).
+   *
+   * A plain boolean, unlike the block above: it has no companions to preserve.
+   */
+  | 'dropAllThinking'
 
 /**
  * Whether a save failure is a FILE-CONTENTION refusal.
@@ -145,7 +151,7 @@ function fieldSnapshotOf(
  * the field's live value, preserving the other region.
  */
 async function saveViaHostEndpoint(
-  field: 'accounts' | 'regions' | 'cliBridge' | 'sidebarPanel' | UpstreamSwitchField,
+  field: 'accounts' | 'regions' | 'cliBridge' | 'sidebarPanel' | 'pollIntervalMs' | UpstreamSwitchField,
   region: WorkBuddyWebRegion | undefined,
   value: unknown,
 ): Promise<Record<string, unknown> | undefined> {
@@ -198,7 +204,10 @@ export function cliBridgeEnabledOf(configured: unknown): boolean {
  * @param field - which switch to read.
  * @returns whether the switch is on.
  */
-export function upstreamSwitchOf(configured: unknown, field: 'usageIdentity' | 'keepPromptLast'): boolean {
+export function upstreamSwitchOf(
+  configured: unknown,
+  field: 'usageIdentity' | 'keepPromptLast' | 'dropAllThinking',
+): boolean {
   const value = (configured as Record<string, unknown> | undefined)?.[field]
   return unwrapVolatileDeep(value) === true
 }
@@ -323,7 +332,16 @@ export async function writeUpstreamSwitch(
   }
   if (delivered) {
     const after = scope.getSnapshot().value
-    const landed = field === 'usageIdentity' || field === 'keepPromptLast'
+    // EVERY TOP-LEVEL BOOLEAN MUST BE NAMED HERE. The chain's final arm reads a
+    // `readonly string[]` and spreads it — so an unnamed boolean field reaches it
+    // and throws `TypeError: true is not iterable`. That is exactly what happened
+    // to `dropAllThinking`: the save had already LANDED, but the verification
+    // threw, so the card reported a failure and left the switch un-flipped while
+    // the config really had changed. A false failure on a successful write is
+    // worse than a plain one.
+    //
+    // Adding a new switch? Add it to the first arm, not the last.
+    const landed = field === 'usageIdentity' || field === 'keepPromptLast' || field === 'dropAllThinking'
       ? upstreamSwitchOf(after, field) === value
       : field === 'sessionTitle'
         ? JSON.stringify(sessionTitleOf(after)) === JSON.stringify(value)
@@ -442,6 +460,60 @@ export async function writeSidebarPanelEnabled(
   throw hostError instanceof Error
     ? hostError
     : new WorkBuddySettingsWriteError('sidebarPanel', 'neither the Host save endpoint nor the settings scope persisted the value')
+}
+
+/**
+ * Read the card's refresh interval out of a settings snapshot.
+ *
+ * Coerced against the offered set, and an unrecognized value reads as the
+ * default. The direction matters: this number drives `setInterval`, so a typo in
+ * the settings file must not become a sub-second poll. Coercing on READ as well
+ * as on the Host means a stale browser mirror cannot arm a cadence the Host
+ * would have refused.
+ */
+export function pollIntervalMsOf(value: unknown): number {
+  const raw = (value as { pollIntervalMs?: unknown } | undefined)?.pollIntervalMs
+  return typeof raw === 'number' && WORKBUDDY_POLL_INTERVALS_MS.includes(raw)
+    ? raw
+    : WORKBUDDY_DEFAULT_POLL_INTERVAL_MS
+}
+
+/**
+ * Persist the card's refresh interval.
+ *
+ * Same two-writer shape as {@link writeSidebarPanelEnabled}: the Host endpoint is
+ * authoritative, the settings scope is the fallback for an older Host. A plain
+ * top-level number, so there is no sibling state to preserve.
+ *
+ * @param scope - the bound settings scope for this plugin's namespace.
+ * @param intervalMs - one of {@link WORKBUDDY_POLL_INTERVALS_MS}.
+ * @throws {WorkBuddySettingsWriteError} when neither writer persists the value.
+ */
+export async function writePollIntervalMs(
+  scope: WorkBuddyAccountScope,
+  intervalMs: number,
+): Promise<void> {
+  let hostError: unknown
+  try {
+    const authoritative = await saveViaHostEndpoint('pollIntervalMs', undefined, intervalMs)
+    if (authoritative !== undefined) {
+      // Mirror what the Host stored, never a client-side re-merge.
+      try { await scope.set('pollIntervalMs', authoritative['pollIntervalMs']) } catch { /* optional */ }
+    }
+    return
+  } catch (error) {
+    hostError = error
+  }
+  let delivered = false
+  try {
+    delivered = (await scope.set('pollIntervalMs', intervalMs)) !== false
+  } catch {
+    delivered = false
+  }
+  if (delivered && pollIntervalMsOf(scope.getSnapshot().value) === intervalMs) return
+  throw hostError instanceof Error
+    ? hostError
+    : new WorkBuddySettingsWriteError('pollIntervalMs', 'neither the Host save endpoint nor the settings scope persisted the value')
 }
 
 /**
@@ -786,6 +858,38 @@ export async function writeRegionEnabled(
 }
 
 /**
+ * Write the CN gateway override (issue #220), with the same landed-check as
+ * every other settings write.
+ *
+ * Carries the region's whole slot through untouched — only `cnBase` changes —
+ * so writing a host cannot drop the model directory, the pool preferences or
+ * the switches that live beside it in the same slot.
+ *
+ * Validation is deliberately NOT here: the caller runs `resolveCnGateway` before
+ * calling, because the rejection reason has to be worded for the user ("not a
+ * known CN brand" vs "must be https"), and a bare `WorkBuddySettingsWriteError`
+ * cannot say that. This function's only job is landing the value.
+ *
+ * @param scope - the bound settings scope for this plugin's namespace.
+ * @param region - the region being written (always `cn` today: the international
+ *   gateways follow the credential's brand domain and have no counterpart).
+ * @param cnBase - the validated base URL, or `''` to restore the built-in gateway.
+ * @param slot - the region's COMPLETE next slot (caller owns the merge).
+ * @throws {WorkBuddySettingsWriteError} when neither writer persists the value.
+ */
+export async function writeRegionCnBase(
+  scope: WorkBuddyAccountScope,
+  region: WorkBuddyWebRegion,
+  cnBase: string,
+  slot: Record<string, unknown>,
+): Promise<void> {
+  await writeField(scope, 'regions', region, slot, readBack => {
+    const stored = readBack as Record<string, unknown> | null | undefined
+    return stored !== null && stored !== undefined && stored['cnBase'] === cnBase
+  })
+}
+
+/**
  * Show or hide one region's sidebar credit line, with the same landed-check as
  * every other settings write.
  *
@@ -862,6 +966,30 @@ export async function writeRegionPreferredVideoModels(
   })
 }
 
+/**
+ * Set (or clear) this region's text-to-image model choice, verifying it landed.
+ *
+ * `modelId` of `undefined` / `''` clears it back to "follow the catalog". The
+ * landed check matters here for the same reason as the video pin: a picker that
+ * silently reverted would leave the user believing their images come out
+ * watermark-free when the tool is still using the watermarked model.
+ */
+export async function writeRegionPreferredImageModel(
+  scope: WorkBuddyAccountScope,
+  region: WorkBuddyWebRegion,
+  modelId: string | undefined,
+  slot: Record<string, unknown>,
+): Promise<void> {
+  await writeField(scope, 'regions', region, slot, readBack => {
+    const stored = readBack as Record<string, unknown> | null | undefined
+    if (stored === null || stored === undefined) return false
+    const current = stored['preferredImageModel']
+    return modelId === undefined || modelId === ''
+      ? current === undefined || current === ''
+      : current === modelId
+  })
+}
+
 export async function writeRegionCreditsShown(
   scope: WorkBuddyAccountScope,
   region: WorkBuddyWebRegion,
@@ -871,6 +999,25 @@ export async function writeRegionCreditsShown(
   await writeField(scope, 'regions', region, slot, readBack => {
     const stored = readBack as Record<string, unknown> | null | undefined
     return stored !== null && stored !== undefined && stored['showCreditsInMainUi'] === shown
+  })
+}
+
+/**
+ * Write one region's new-model-segment opt-in, verifying it landed.
+ *
+ * Sibling of {@link writeRegionCreditsShown}: same whole-slot merge, same
+ * landed check. The landed check reads `=== shown`, so an explicit `false`
+ * (the default) verifies just as strictly as a `true`.
+ */
+export async function writeRegionNewModelsShown(
+  scope: WorkBuddyAccountScope,
+  region: WorkBuddyWebRegion,
+  shown: boolean,
+  slot: Record<string, unknown>,
+): Promise<void> {
+  await writeField(scope, 'regions', region, slot, readBack => {
+    const stored = readBack as Record<string, unknown> | null | undefined
+    return stored !== null && stored !== undefined && stored['showNewModelsInMainUi'] === shown
   })
 }
 

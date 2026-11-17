@@ -6,7 +6,9 @@ import {
   writeAccountSlot,
   writeRegionEnabled,
   writeRegionModels,
+  writeRegionNewModelsShown,
   writePoolPreferences,
+  writeUpstreamSwitch,
 } from '../src/client/account-selection.ts'
 import type { WorkBuddyAccountScope } from '../src/client/account-selection.ts'
 
@@ -23,8 +25,8 @@ describe('isFileContentionWriteError', () => {
     const live = new WorkBuddySettingsWriteError(
       'regions',
       "Host save refused: Error EPERM: operation not permitted, rename "
-      + "'C:\\Users\\Administrator\\.dsh\\profiles\\desktop\\cordis.patch.yml.79498ff8fb27.tmp' "
-      + "-> 'C:\\Users\\Administrator\\.dsh\\profiles\\desktop\\cordis.patch.yml'",
+      + "'C:\\Users\\<you>\\.dsh\\profiles\\desktop\\cordis.patch.yml.79498ff8fb27.tmp' "
+      + "-> 'C:\\Users\\<you>\\.dsh\\profiles\\desktop\\cordis.patch.yml'",
     )
     expect(isFileContentionWriteError(live)).toBe(true)
   })
@@ -461,5 +463,130 @@ describe('coexisting writers on one region slot', () => {
     })
     const regions = document()['regions'] as Record<string, Record<string, unknown>>
     expect(regions.global).toEqual({ lastCatalog: [{ id: 'g' }], pool: { enabled: false } })
+  })
+})
+
+/**
+ * The new-model-segment opt-in write.
+ *
+ * Two properties matter here and nowhere else. First, the landed check is
+ * `=== shown`, so a write of `false` verifies just as strictly as a `true` —
+ * which is what makes "turn it off and have it stay off" true. Second, the
+ * whole region slot travels, because a write that dropped its siblings would
+ * erase the user's model picks along with a display preference.
+ */
+describe('writeRegionNewModelsShown', () => {
+  /** The region's whole slot, as the card builds it from one snapshot read. */
+  const slot = (shown: boolean): Record<string, unknown> => ({
+    showNewModelsInMainUi: shown,
+    lastCatalog: [{ id: 'glm-5.3' }],
+    enabledModelIds: ['glm-5.3'],
+  })
+
+  it('verifies the flag actually landed instead of trusting a resolved set()', async () => {
+    // Store the OPPOSITE of what is being written, so a no-op `set` leaves a
+    // mismatch behind. (Writing the value already stored would "land" trivially
+    // and prove nothing — which is exactly how this assertion first went green
+    // against a locked scope.)
+    const { scope } = scopeWith({ regions: { cn: slot(true) } }, { locked: true })
+    await expect(writeRegionNewModelsShown(scope, 'cn', false, slot(false)))
+      .rejects.toThrow(WorkBuddySettingsWriteError)
+  })
+
+  it('names the field it failed on', async () => {
+    const { scope } = scopeWith({}, { locked: true })
+    await expect(writeRegionNewModelsShown(scope, 'cn', true, slot(true)))
+      .rejects.toMatchObject({ field: 'regions' })
+  })
+
+  it('accepts a write that lands, in both directions', async () => {
+    const on = scopeWith({ regions: { cn: slot(false) } })
+    await expect(writeRegionNewModelsShown(on.scope, 'cn', true, slot(true))).resolves.toBeUndefined()
+    const regions = on.document()['regions'] as Record<string, { showNewModelsInMainUi?: boolean }>
+    expect(regions.cn?.showNewModelsInMainUi).toBe(true)
+
+    const off = scopeWith({ regions: { cn: slot(true) } })
+    await expect(writeRegionNewModelsShown(off.scope, 'cn', false, slot(false))).resolves.toBeUndefined()
+    const after = off.document()['regions'] as Record<string, { showNewModelsInMainUi?: boolean }>
+    expect(after.cn?.showNewModelsInMainUi).toBe(false)
+  })
+
+  it('carries the rest of the slot through, so a display toggle keeps the directory', async () => {
+    const { scope, document } = scopeWith({ regions: {} })
+    await writeRegionNewModelsShown(scope, 'cn', true, slot(true))
+    const regions = document()['regions'] as Record<string, { lastCatalog?: unknown, enabledModelIds?: unknown }>
+    expect(regions.cn?.lastCatalog).toEqual([{ id: 'glm-5.3' }])
+    expect(regions.cn?.enabledModelIds).toEqual(['glm-5.3'])
+  })
+
+  it('rejects a slot that exists but carries the WRONG flag', async () => {
+    const scope: WorkBuddyAccountScope = {
+      getSnapshot: () => ({ value: { regions: { cn: { showNewModelsInMainUi: false } } } }),
+      set: async () => {},
+    }
+    await expect(writeRegionNewModelsShown(scope, 'cn', true, { showNewModelsInMainUi: false }))
+      .rejects.toThrow(WorkBuddySettingsWriteError)
+  })
+})
+
+/**
+ * THE FALLBACK WRITE PATH, FOR EVERY FIELD KIND IT CAN CARRY.
+ *
+ * `writeUpstreamSwitch` writes to the Host endpoint first; when that is
+ * unreachable it falls back to `scope.set`, then verifies the value landed by
+ * reading it back. That verification is a chain of type-specific arms, and the
+ * FINAL arm spreads a `readonly string[]`.
+ *
+ * A boolean field that is not named in an earlier arm therefore reaches that
+ * spread, and `[...true]` throws `TypeError: true is not iterable`. That is what
+ * happened to `dropAllThinking` (issue #213): the save had already LANDED, but
+ * verification threw, so the card reported a failure and left the switch
+ * un-flipped while the config really had changed. A false failure on a
+ * successful write is worse than a plain failure — the user sees an error for an
+ * operation that worked.
+ *
+ * These tests drive the REAL `writeUpstreamSwitch` down the fallback path
+ * (no fetch stub, so the Host endpoint attempt fails) for one field of each kind,
+ * which is what makes the arm chain itself the thing under test.
+ */
+describe('writeUpstreamSwitch verification, on the fallback path', () => {
+  /** No Host endpoint: `fetch` rejects, so the scope path is the one that runs. */
+  const withoutHost = async <T>(run: () => Promise<T>): Promise<T> => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (() => Promise.reject(new Error('no host endpoint'))) as typeof fetch
+    try {
+      return await run()
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+
+  it('verifies a plain boolean switch without throwing', async () => {
+    const { scope, document } = scopeWith({})
+    await withoutHost(() => writeUpstreamSwitch(scope, 'dropAllThinking', true))
+    expect(document()['dropAllThinking']).toBe(true)
+    // …and the OFF direction, so a read-back that always answered `true` fails.
+    await withoutHost(() => writeUpstreamSwitch(scope, 'dropAllThinking', false))
+    expect(document()['dropAllThinking']).toBe(false)
+  })
+
+  it('verifies every other boolean and array kind the same way', async () => {
+    // The regression this pins is "a new field fell into the wrong arm", so each
+    // arm is exercised: boolean (two of them), string[], and an object block.
+    const { scope, document } = scopeWith({})
+    await withoutHost(() => writeUpstreamSwitch(scope, 'keepPromptLast', true))
+    expect(document()['keepPromptLast']).toBe(true)
+    await withoutHost(() => writeUpstreamSwitch(scope, 'extraInjectedPrefixes', ['a', 'b']))
+    expect(document()['extraInjectedPrefixes']).toEqual(['a', 'b'])
+    await withoutHost(() => writeUpstreamSwitch(scope, 'sessionTitle', { enabled: true, model: 'wb-lite' }))
+    expect(document()['sessionTitle']).toEqual({ enabled: true, model: 'wb-lite' })
+  })
+
+  it('still reports a real failure when the write is dropped by a locked file', async () => {
+    // The complement: the fallback must not swallow a genuine failure. Without
+    // this, "never throws" would pass while every broken write went unreported.
+    const { scope } = scopeWith({}, { locked: true })
+    await expect(withoutHost(() => writeUpstreamSwitch(scope, 'dropAllThinking', true)))
+      .rejects.toBeInstanceOf(WorkBuddySettingsWriteError)
   })
 })

@@ -20,7 +20,7 @@ import { createAssistantMessageEventStream, createProvider, isContextOverflow } 
 import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, AuthContext, Context, CredentialStore, Message, Model, Provider, ProviderStreams } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { ReasoningEffortId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, LlmModelReasoningInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmModelInfo, LlmModelReasoningInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -29,12 +29,13 @@ import type { WorkBuddyCatalog, WorkBuddyModelInfo } from './catalog.ts'
 import type { WorkBuddyShim } from './shim.ts'
 import { offRefused } from './off-thinking.ts'
 import { defaultEffortFor } from './default-effort.ts'
+import { promoBadgeTone, selectPromoBadge } from './promo.ts'
 import { WORKBUDDY_DEFAULT_EFFORT } from './default-effort.ts'
-import { WORKBUDDY_FALLBACK_SYSTEM_PROMPT } from './upstream.ts'
+import { isBodyOversizeRefusal, WORKBUDDY_FALLBACK_SYSTEM_PROMPT } from './upstream.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 import { piAiRuntimeInfo } from './pi-ai-runtime.ts'
 import type { PiAiGeneration } from './pi-ai-runtime.ts'
-import type { ContextRescue } from './context-rescue.ts'
+import type { ContextRescue, RescueCause } from './context-rescue.ts'
 
 /**
  * The tier a request gets when it names none — compaction summaries, above all
@@ -66,13 +67,18 @@ export const WORKBUDDY_PROVIDERS: Readonly<Record<WorkBuddyRegion, string>> = {
  *
  * pi-ai keeps a historical thinking block as `thinking` only when the message
  * that carried it names the SAME provider, api and model id as the request in
- * flight (`transform-messages.js:68`); every other block is downgraded to plain
- * `text` (`:88–96`) — downgraded, not dropped, which is why no byte count ever
- * explained the 1.94× regional jump. The two gateways are two provider STRINGS
- * for ONE model, so a transcript recorded in one region was replayed as text in
- * the other, and issue #59's reporter measured exactly that: 708K → 1.374M on
- * byte-identical history, and a compression request that could then never fit
- * the window it was computed for.
+ * flight (`transform-messages.js`, `isSameModel`); every other block is
+ * downgraded to plain `text` — downgraded, not dropped, which is why no byte
+ * count ever explained the 1.94× regional jump. The two gateways are two
+ * provider STRINGS for ONE model, so a transcript recorded in one region was
+ * replayed as text in the other, and issue #59's reporter measured exactly
+ * that: 708K → 1.374M on byte-identical history, and a compression request
+ * that could then never fit the window it was computed for.
+ *
+ * (pi-ai 1.3 changed the second half: a foreign block is now DISCARDED rather
+ * than rewritten as text. The identity stamp is unaffected — it is what makes
+ * the block count as same-model in the first place, and that comparison is
+ * unchanged in every generation this plugin declares.)
  *
  * The stamp is NOT inert, and reading it as inert is what broke issue #75.
  * `provider` is the KEY pi-ai dispatches on: `requireProvider` resolves
@@ -162,10 +168,42 @@ export const WORKBUDDY_PROVIDER_DISPLAY_NAMES: Readonly<Record<WorkBuddyRegion, 
 export const WORKBUDDY_STREAM_IDLE_TIMEOUT_MS = 300_000
 
 /**
- * Image-request budgets at the dsh-llm-pi-ai defaults; the profile type made
- * them required in 0.1.1-rc.2.
+ * Image-request budgets for the route's `ResolvedPiAiProviderProfile`.
+ *
+ * The three byte/pixel budgets are the dsh-llm-pi-ai defaults (`0.1.1-rc.2`
+ * made them required on the resolved profile).
+ *
+ * The two COUNT fields arrived with DSH 0.2.2 (`0.2.2-rc.1`), where
+ * `dsh-llm-pi-ai` began enforcing a per-request image OCCURRENCE limit
+ * (`maxRequestImages`, its own default 50) and the offload step that trims it
+ * (`imageOffloadCountQuantum`, default `min(10, maxRequestImages)`). Both are
+ * REQUIRED on the resolved profile, so this route must state a value; the
+ * value is the plugin's decision, not a copy of the host's.
+ *
+ * WHY NOT 50. Until 0.2.2 this route had NO occurrence limit at all: the
+ * adapter only ever passed the byte budget down (`toPiContextWithImages`
+ * spreads `maxImages` only when it is defined), so a long session could carry
+ * any number of images as long as the base64 payload fit. Adopting the host's
+ * default would therefore NARROW this plugin's behaviour as a silent side
+ * effect of a dependency bump — the kind of change that shows up as a user's
+ * image-heavy session suddenly failing with `IMAGE_OFFLOAD_REQUIRED`.
+ *
+ * So both values are deliberately pinned far above any real request: they are
+ * a TYPE requirement satisfied with "no practical limit", which keeps today's
+ * behaviour byte-identical. `maxRequestImages` is a count of image
+ * occurrences and the upstream gateway caps a request far below this on its
+ * own; `imageOffloadCountQuantum` must not exceed `maxRequestImages`
+ * (`dsh-llm-pi-ai` validates exactly that), so it is pinned to the same
+ * giant value rather than to 10.
+ *
+ * If the gateway's real per-request image cap ever gets measured, THAT is the
+ * number to put in `maxRequestImages` — with a comment saying where it came
+ * from. Do not "borrow" the host's 50: it belongs to the host's own pi-ai
+ * routes, not to WorkBuddy.
  */
 const REQUEST_IMAGE_BUDGETS = {
+  maxRequestImages: 1_000_000,
+  imageOffloadCountQuantum: 1_000_000,
   maxRequestImageBytes: 20_971_520,
   requestImagePixelBudget: 4_194_304,
   requestImageMaxBytes: 1_048_576,
@@ -248,6 +286,30 @@ export interface WorkBuddyAdapterOptions {
    */
   dropForeignThinking?: () => boolean
   /**
+   * Route B (opt-in): ask pi-ai to stamp the host's session id onto each request
+   * as session-affinity HEADERS, so the loopback shim can read it and give the
+   * upstream a stable, session-scoped conversation id (a domain-separated
+   * digest; the real session id never leaves the process).
+   *
+   * OFF by default: this changes headers the provider sends AND is only correct
+   * if the shim is loopback-only + bearer-gated (it is — see `src/shim.ts`). Read
+   * LIVE so the card toggle takes effect on the next request without a reload.
+   * See `docs/ROUTE-B-SESSION-ID.md`; no upstream mechanism is asserted.
+   */
+  sessionConversationId?: () => boolean
+  /**
+   * Strip EVERY historical thinking block before the request goes out (issue #213).
+   *
+   * OFF by default, and this one is not a styling choice: the model loses its own
+   * earlier reasoning from context, which is exactly what it was doing, so a user
+   * should turn this on deliberately — typically AFTER seeing a 11128 they can match
+   * to reasoning text. The reporter's evidence for that match is in #213.
+   *
+   * Read LIVE for the same reason `dropForeignThinking` is: the switch has to work
+   * on the next turn of the session that just failed, without a reload.
+   */
+  dropAllThinking?: () => boolean
+  /**
    * Told which foreign thinking blocks a request dropped, so the reply can name
    * the condition instead of leaving the user to conclude the model broke
    * (issue #147 asks for at least a visible hint). Called at most once per
@@ -277,8 +339,36 @@ export interface WorkBuddyAdapter {
   invalidate: () => void
 }
 
-const THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+/**
+ * One selector badge, in the shape the host's model directory accepts from
+ * DSH 0.2.2 on (`LlmModelInfo.badge`).
+ *
+ * Declared LOCALLY for the same reason `listModels` uses the spread form: this
+ * plugin's peer range still starts at `0.1.7-rc.1`, whose `LlmModelInfo` has no
+ * such field, so importing the type would not compile there. The shape is three
+ * fields and it is stable; on 0.1.x nothing reads the property.
+ *
+ * `text` is a table when the badge has per-language wording. `en` is REQUIRED
+ * by the host's resolver — a table without it resolves to `undefined`.
+ *
+ * WHY THE TABLE BRANCH NAMES `en` EXPLICITLY. The host's own type is
+ * `LocalizedText = string | { readonly en: string; readonly [locale: string]:
+ * string }` (`@deepseek-ai/dsh-package-manifest`): a bare
+ * `Record<string, string>` is NOT assignable to it, because the required `en`
+ * exists only in the literal type. Declaring this locally as a loose record
+ * compiled against the 0.1.7 declarations (where the plugin's field never met
+ * the host's) and stopped compiling once devDeps moved to the 0.2.2 line —
+ * the plugin was still producing the right runtime values, but the type could
+ * no longer express the invariant it depends on. Spelling `en` out is not a
+ * workaround for that error: it is the invariant (an `en`-less table makes the
+ * chip vanish) stated where the compiler can check it.
+ */
+export interface LlmModelBadge {
+  text: string | ({ en: string } & Record<string, string>)
+  tone: 'neutral' | 'info' | 'success' | 'warning'
+}
 
+const THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 type WorkBuddyThinkingLevel = typeof THINKING_LEVELS[number]
 type WorkBuddyThinkingLevelMap = Partial<Record<'off' | WorkBuddyThinkingLevel, string | null>>
 
@@ -364,8 +454,49 @@ function toPiModel(
   info: WorkBuddyModelInfo,
   baseUrl: string,
   identity: string = WORKBUDDY_MODEL_IDENTITY,
+  midConvoSystemMessages = false,
+  sessionAffinity = false,
 ): Model<Api> {
   const thinkingLevelMap = workBuddyThinkingLevelMap(info)
+  // Declaring this CHANGES THE BYTES we send, so it is not a free statement.
+  //
+  // `dsh-llm-pi-ai` derives the request's `systemPromptUpdate: 'in-history'`
+  // from exactly this flag (`conversationUpdates()`), and the agent loop then
+  // APPENDS a changed system prompt after the cached history instead of
+  // rewriting node 0 — a mid-conversation `system` message goes out AS `system`
+  // instead of being folded into a `<system-reminder>` user turn. That is what
+  // preserves the upstream prefix cache across a tool-schema change (a plugin
+  // installed, an MCP server added, a skill edited), which otherwise re-billed
+  // the whole context at full price — tens of credits on one turn of a long
+  // session.
+  //
+  // The catch: the appended prompt is only obeyed if the gateway reads the
+  // LATEST `system` message regardless of position. Measured on THIS gateway
+  // (CN region): `system(S1) + history + system(S2) + ask` answered from S2, and
+  // the head stayed reusable (49% → 93% on the repeat). NOT measured on the
+  // international gateway, which is a different upstream — so this stays CN-only
+  // until someone measures it there. The failure mode is not a wasted credit: a
+  // gateway that reads only the head would keep obeying the OLD prompt, silently.
+  // Hence a parameter rather than an unconditional stamp.
+  const compat = {
+    ...midConvoSystemMessages
+      ? { supportsReasoningEffort: thinkingLevelMap !== undefined, supportsMidConvoSystemMessages: true }
+      : { supportsReasoningEffort: thinkingLevelMap !== undefined },
+    // Route B (opt-in): pi-ai's `createClient` reads these two keys and, when a
+    // session id is present on the request, stamps `session_id` /
+    // `x-client-request-id` / `x-session-affinity` on the HTTP request to the
+    // LOOPBACK shim. The shim — not pi-ai — is the only place that turns that
+    // value into an upstream id, and it uses a domain-separated digest.
+    //
+    // Both keys are absent in the default shape, so `getCompat` keeps pi-ai's
+    // detected default (`sendSessionAffinityHeaders: false`) and NOTHING changes
+    // on the wire for existing users. The value is a captured boolean at model
+    // construction (models are rebuilt on catalog refresh); the live getter on
+    // the adapter option decides WHICH model shape `buildModels` produces.
+    ...sessionAffinity
+      ? { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openai' as const }
+      : {},
+  }
   return {
     id: info.id,
     name: workBuddyDisplayName(info),
@@ -378,7 +509,7 @@ function toPiModel(
     maxTokens: info.maxTokens,
     reasoning: thinkingLevelMap !== undefined,
     ...thinkingLevelMap === undefined ? {} : { thinkingLevelMap },
-    compat: { supportsReasoningEffort: thinkingLevelMap !== undefined },
+    compat,
   } as unknown as Model<Api>
 }
 
@@ -647,7 +778,8 @@ function transcript<T>(context: Context): T {
  * ISSUE #102. pi-ai replays a thinking block as `thinking` only when the message
  * that produced it names the same `provider` / `api` / `model` as the request in
  * flight (`utils/transform-messages.js`, the `isSameModel` branch); everything
- * else is flattened to `{type:'text', text: thinking}`.
+ * else is flattened to `{type:'text', text: thinking}` — or, since pi-ai 1.3,
+ * discarded outright. Either way the block stops being reasoning.
  *
  * The durable transcript the HOST hands back does not carry the identity. The
  * agent loop writes `source.provider = request.provider`, and `request.provider`
@@ -771,12 +903,21 @@ export function alignAssistantIdentities(
  *
  * - `flattened`: `stopReason` is a normal completion, so `transform-messages`
  *   turns the block into `{type:'text', text: thinking}` — the whole reasoning
- *   body lands in the visible answer.
+ *   body lands in the visible answer. This is the disposition up to pi-ai 1.2;
+ *   see the note on the field below for what 1.3+ does with it.
  * - `dropped`: `stopReason` is `error`/`aborted`, so the entire message is
  *   skipped; nothing reaches the wire and nothing reaches the user. It is
  *   reported anyway, because it still costs context: the model's answer to
  *   "why did my last turn say nothing" is this line, and a caller cannot see it
  *   from the transcript.
+ *
+ * ⚠️ On pi-ai 1.3+ the `flattened` label is historical, not predictive: the
+ * library discards a foreign block instead of rewriting it, so the "prose
+ * leak" this name describes can no longer happen there. The label is kept
+ * because it is what the CALLER asks about ("was this reasoning about to
+ * become my answer?") and because the repair — which is this plugin's own
+ * guarantee, independent of whichever pi-ai a user resolves — is still the
+ * thing that decides.
  */
 export interface ForeignThinkingBlock {
   /** Index of the message in the context's `messages`. */
@@ -801,8 +942,8 @@ function blocksOf(message: unknown): unknown[] {
  *
  * `requestModelId` closes the THIRD leg of pi-ai's own predicate. `isSameModel`
  * is `provider === … && api === … && model === model.id`
- * (`transform-messages.js:68–70`); this function used to compare only the first
- * two. The consequence was a blind spot the size of one whole route: a session
+ * (`transform-messages.js`, and its line numbers move between releases, so this
+ * file names the symbol); this function used to compare only the first two. The consequence was a blind spot the size of one whole route: a session
  * that switches MODELS inside one region — `hy3` → `deepseek-v4.1-flash`, both
  * served by this bundle, both stamped `provider: workbuddy` — keeps the provider
  * and api legs equal, so nothing here noticed, while pi-ai flattened every
@@ -882,12 +1023,12 @@ function isCrossProviderAssistant(
  * Every foreign thinking block pi-ai would turn into visible prose (issue #147).
  *
  * THE DEFECT. pi-ai keeps a historical `thinking` block only while
- * `isSameModel` holds — provider AND api AND model id all equal to the request
- * (`transform-messages.js:68`). For everything else it does NOT drop the block:
- * `:87–90` rewrites it to `{type:'text', text: thinking}`, which is the answer
- * channel. A session that moved between providers therefore arrives with its
- * other provider's working notes already spelled as prose, and the model reads
- * that shape and copies it.
+ * `isSameModel` holds — provider AND api AND model id all equal to the request.
+ * For everything else, up to pi-ai 1.2, it did NOT drop the block: it rewrote
+ * it to `{type:'text', text: thinking}`, which is the answer channel. A session
+ * that moved between providers therefore arrives with the other provider's
+ * working notes already spelled as prose, and the model reads that shape and
+ * copies it.
  *
  * Issue #147 measured the consequence on a real 80-step turn: 56 assistant
  * messages carried an answer while their own `reasoning` was ≤ 1 character,
@@ -900,6 +1041,14 @@ function isCrossProviderAssistant(
  * WHY THIS IS READ-ONLY. Nothing here rewrites the transcript:
  * {@link dropForeignThinking} does, and the split keeps the DIAGNOSIS available
  * to surfaces that must not change bytes (the card, the reply notice).
+ *
+ * WHY IT STILL RUNS ON pi-ai 1.3+. That library now discards a foreign block
+ * itself, so on paper this repair has nothing left to do. It stays because the
+ * resolved pi-ai is a PER-PROCESS fact, not a package-level one: a nested copy
+ * shadows the host's (issue #24 proved it), so the plugin cannot assume any
+ * particular generation for the user in front of it. The repair is this
+ * bundle's own guarantee — "another model's reasoning never reaches this
+ * request" — and it is cheaper than reasoning about which copy is loaded.
  *
  * @param context - a pi-ai context, before or after `alignAssistantIdentities`.
  * @param identity - the identity this adapter stamps on its own models.
@@ -936,6 +1085,62 @@ export function foreignThinkingOf(
       // (`:83–84`), so reporting it would be a false positive.
       if (characters === 0) continue
       found.push({ messageIndex, blockIndex, characters, variant })
+    }
+  }
+  return found
+}
+
+/**
+ * EVERY thinking block in the transcript, whoever produced it (issue #213).
+ *
+ * The narrow repairs above (`foreignThinkingOf`, `crossProviderThinkingOf`) exist
+ * so a different model's reasoning is never replayed as this one's. This one
+ * answers a different question: the WorkBuddy CHANNEL GATE scans the request
+ * text, and a reporter matched every banned opening in a 11128 failure against
+ * the session log's `reasoning` blocks character for character. The gate reads
+ * what we send, and one of the things we send is our own past reasoning
+ * (`reasoning_content`, emitted whenever a thinking block carries a signature).
+ *
+ * So this is not a repair of a mislabelled turn — it is a REDACTION, and it is
+ * why it is a user switch rather than a default: dropping the model's own
+ * reasoning from history changes what the model can see about its earlier work,
+ * which is a real cost paid to get past the gate. The official client's history
+ * very likely carries no thinking text at all, which is the reporter's point and
+ * the reason this is worth offering.
+ *
+ * `variant` is 'flattened' for every block, and that is an APPROXIMATION this
+ * function cannot refine: the real outcome depends on the block's signature,
+ * which only pi-ai's request builder can see.
+ *
+ *   - a block whose `thinkingSignature` is one of the three reasoning field names
+ *     is REPLAYED as that field (`reasoning_content` for this vendor), not
+ *     flattened;
+ *   - a block with NO signature is never emitted at all - it is dropped from the
+ *     request, not turned into prose;
+ *   - a block whose message fails `isSameModel` IS flattened into assistant prose
+ *     (`transform-messages.js`, the `isSameModel` else-branch), and that is the
+ *     only real 'flattened' case — up to pi-ai 1.2. From 1.3 such a block is
+ *     discarded instead, which moves it into the second bullet's outcome.
+ *
+ * So the field is deliberately not surfaced to the user: `variant` reaches
+ * nothing but the diagnostic callback, and a label that is wrong for two of the
+ * three cases would mislead whoever finally does display it. The count is what
+ * the user is told ("N blocks were removed"), which is true for all three.
+ */
+export function allThinkingOf(context: Context): ForeignThinkingBlock[] {
+  const messages = (context as { messages?: unknown }).messages
+  if (!Array.isArray(messages)) return []
+  const found: ForeignThinkingBlock[] = []
+  for (const [messageIndex, message] of messages.entries()) {
+    for (const [blockIndex, block] of blocksOf(message).entries()) {
+      if (typeof block !== 'object' || block === null) continue
+      const fields = block as Record<string, unknown>
+      if (fields['type'] !== 'thinking') continue
+      if (fields['redacted'] === true) continue
+      const thinking = fields['thinking']
+      const characters = typeof thinking === 'string' ? thinking.length : 0
+      if (characters === 0) continue
+      found.push({ messageIndex, blockIndex, characters, variant: 'flattened' })
     }
   }
   return found
@@ -1046,11 +1251,55 @@ export interface TranscriptRepairOptions {
    */
   dropForeignThinking?: boolean
   /**
+   * Drop EVERY historical thinking block, including this model's own (issue #213).
+   *
+   * Wider than `dropForeignThinking` and answers a different question: that one
+   * repairs a turn whose provenance is wrong, this one REDACTES text the channel
+   * gate scans. `true` supersedes it.
+   */
+  dropAllThinking?: boolean
+  /**
    * Told how many blocks that repair removed and where, so a surface can name
    * the condition the user is actually looking at. Called at most once per
    * request, and only when something was removed.
    */
   onForeignThinking?: (blocks: readonly ForeignThinkingBlock[]) => void
+}
+
+/**
+ * Pick the repair this request needs and apply it.
+ *
+ * EXTRACTED so the choice itself is testable. When the selection lived inline in
+ * `prepare`, the only thing a test could assert was what each PREDICATE returns —
+ * and a mutation that deleted the `dropAllThinking` branch entirely still left
+ * every test green, because no test ever asked "which predicate ran". That is a
+ * decoration, not a guard (AGENTS.md: a test that stays green when you break the
+ * code is not a test).
+ *
+ * The order is load-bearing: `dropAllThinking` is checked FIRST because it is the
+ * broadest. A user who turned it on has decided the gate matters more than the
+ * model seeing its own past reasoning, so the narrow "is this block foreign?"
+ * question is no longer the one to ask.
+ */
+export function applyTranscriptRepair(
+  context: Context,
+  repair?: TranscriptRepairOptions,
+  identity: string = WORKBUDDY_MODEL_IDENTITY,
+  requestModelId?: string,
+  ownedRoutes: readonly string[] = [WORKBUDDY_PROVIDER, WORKBUDDY_GLOBAL_PROVIDER],
+): Context {
+  const affected = repair?.dropAllThinking === true
+    ? allThinkingOf(context)
+    : repair?.dropForeignThinking === true
+      ? foreignThinkingOf(context, identity, requestModelId)
+      : crossProviderThinkingOf(context, identity, ownedRoutes)
+  if (affected.length === 0) return context
+  try {
+    repair?.onForeignThinking?.(affected)
+  } catch {
+    // A diagnostic must never fail a chat request.
+  }
+  return dropThinkingBlocks(context, affected)
 }
 
 function withLegacyContext(
@@ -1080,16 +1329,11 @@ function withLegacyContext(
     // BETWEEN MODELS inside one region (`hy3` → `deepseek-v4.1-flash`, both on
     // this route) degraded exactly like a cross-provider switch, while this
     // repair saw nothing to do: provider and api both still matched.
-    const affected = repair?.dropForeignThinking === true
-      ? foreignThinkingOf(aligned, identity, requestModelId)
-      : crossProviderThinkingOf(aligned, identity, ownedRoutes)
-    if (affected.length === 0) return aligned
-    try {
-      repair?.onForeignThinking?.(affected)
-    } catch {
-      // A diagnostic must never fail a chat request.
-    }
-    return dropThinkingBlocks(aligned, affected)
+    // ISSUE #213 takes precedence over both repairs, and it is checked FIRST
+    // because it is the broadest: a user who turned it on has decided the gate
+    // matters more than the model seeing its own past reasoning, so the narrow
+    // "is this block foreign?" question is no longer the one to ask.
+    return applyTranscriptRepair(aligned, repair, identity, requestModelId, ownedRoutes)
   }
   if (generation === 'modern') {
     return {
@@ -1115,6 +1359,34 @@ function withLegacyContext(
         options,
       ),
   }
+}
+
+/**
+ * Which rescue, if any, an error event calls for (issue #258).
+ *
+ * ALL of an error message's text is searched, in the shapes pi-ai hands over:
+ * `errorMessage` on the assistant message is the one that matters, but a
+ * provider that fills only `content` or throws a bare string has been measured,
+ * so the reader is deliberately tolerant. The scan never throws: a message with
+ * no strings in it simply calls for no rescue.
+ *
+ * `'window'` wins when both readings somehow apply, because the token overflow
+ * is the one this rescue was originally written for and its target is the more
+ * conservative of the two.
+ */
+export function rescueCauseOf(error: AssistantMessage): RescueCause | undefined {
+  if (isContextOverflow(error)) return 'window'
+  const text = [
+    typeof error.errorMessage === 'string' ? error.errorMessage : '',
+    typeof error.content === 'string' ? error.content : '',
+    ...Array.isArray(error.content)
+      ? error.content.map(part => (typeof part === 'object' && part !== null
+        && typeof (part as { text?: unknown }).text === 'string'
+        ? (part as { text: string }).text
+        : ''))
+      : [],
+  ].join(' ')
+  return isBodyOversizeRefusal(text) ? 'body-bytes' : undefined
 }
 
 /**
@@ -1162,8 +1434,17 @@ function withContextRescue(
             if (event.type === 'error') final = event.error
             // Fold before the consumer settles: the error still reaches it, but
             // the surface is already smaller when the host retries.
-            if (event.type === 'error' && isContextOverflow(event.error)) {
-              await rescue.rescue(sessionId, window)
+            //
+            // TWO causes, one rescue (issue #258). `isContextOverflow` only
+            // recognises TOKEN overflow, so a request refused because its body
+            // exceeded a byte ceiling reached this loop and matched nothing —
+            // the surface was never folded and every retry re-sent the same
+            // oversized body. The byte case is detected HERE as well, from the
+            // same message text, and folded with its own target because the two
+            // ceilings are measured in different units (tokens vs bytes).
+            if (event.type === 'error') {
+              const cause = rescueCauseOf(event.error)
+              if (cause !== undefined) await rescue.rescue(sessionId, window, cause)
             }
             out.push(event)
           }
@@ -1260,14 +1541,59 @@ class EffortNormalizingAdapter extends PiAiAdapter {
    */
   private readonly defaultEffort: (model: string) => string | undefined
 
+  /**
+   * The selector badge for one exact model, or `undefined` when it carries none.
+   *
+   * Read LIVE on every `listModels()` call, like {@link effortCapable}: the
+   * answer depends on the clock (a night window opens and closes), and the host
+   * re-reads the catalog rather than caching this for the session.
+   *
+   * @see listModels for why the badge lives here at all.
+   */
+  private readonly modelBadge: (model: string) => LlmModelBadge | undefined
+
   constructor(
     config: PiAiAdapterOptions,
     effortCapable: (model: string) => boolean,
     defaultEffort: (model: string) => string | undefined = () => undefined,
+    modelBadge: (model: string) => LlmModelBadge | undefined = () => undefined,
   ) {
     super(config)
     this.effortCapable = effortCapable
     this.defaultEffort = defaultEffort
+    this.modelBadge = modelBadge
+  }
+
+  /**
+   * The catalog, with this plugin's selector badge attached to each model.
+   *
+   * WHY THIS OVERRIDE EXISTS (issue #138). `conversation.input.model.label` is a
+   * `single` slot, so whichever plugin wins it draws EVERY provider's rows — and
+   * the host's own badge fallback only runs when the cell has NO occupant. A
+   * sibling's chip therefore survives only if it travels as DATA rather than as
+   * a component. From 0.2.2 the host's directory carries exactly such a field
+   * (`LlmModelInfo.badge`), and the only way an adapter can fill it is here:
+   * `resolveModel()` is normalized by the registry, which drops `badge`, so a
+   * value returned from there never reaches the picker.
+   *
+   * WHY THE SPREAD AND NOT AN OBJECT LITERAL. This plugin's peer range still
+   * starts at `0.1.7-rc.1`, where `LlmModelInfo` has no `badge` field — an
+   * object literal naming it would fail to compile against that declaration.
+   * The spread compiles against both, and on 0.1.x the extra property is simply
+   * not read by anything. No runtime version check is needed or wanted.
+   *
+   * WHAT IS DELIBERATELY NOT HERE: the live load level. A catalog refresh costs
+   * one `resolveModelInfo()` per model, so a per-minute fact would have to be
+   * republished by emitting `llm/models-updated` on every probe — and a stale
+   * 🚦 is worse than no 🚦. The load level stays on this plugin's own rows,
+   * where the component can re-read a snapshot per render.
+   */
+  override async listModels(provider: string): Promise<LlmModelInfo[]> {
+    const models = await super.listModels(provider)
+    return models.map((model) => {
+      const badge = this.modelBadge(model.id)
+      return { ...model, ...badge === undefined ? {} : { badge } }
+    })
   }
 
   override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
@@ -1364,7 +1690,17 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
     // The OpenAI SDK pi-ai drives appends `/chat/completions` to baseURL,
     // so the shim's routes line up with the `/v1` prefix in place.
     const baseUrl = `${shim.baseUrl()}/v1`
-    return catalog.current().map(info => toPiModel(info, baseUrl, modelIdentity))
+    // The `in-history` capability travels with the ROUTE, not the model: which
+    // upstream answers is a property of the route, and the two gateways are
+    // separate services with separate behaviour. Only the CN one has been
+    // measured to obey a `system` message placed after the history, so the
+    // international route keeps the pre-existing shape. An unrecognised route id
+    // (a test passing a literal, a future region) gets the conservative default.
+    const midConvoSystemMessages = regionOfProvider(providerId) === 'cn'
+    // Route B is read LIVE here so flipping the card can rebuild the model
+    // shape on the next `getModels`/catalog read without a plugin reload.
+    const sessionAffinity = options.sessionConversationId?.() === true
+    return catalog.current().map(info => toPiModel(info, baseUrl, modelIdentity, midConvoSystemMessages, sessionAffinity))
   }
 
   const base = createProvider({
@@ -1390,6 +1726,7 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
         // Both read per request: the switch is meant to be flipped WHILE
         // looking at the bad turn, and a captured boolean would need a reload.
         get dropForeignThinking() { return options.dropForeignThinking?.() === true },
+        get dropAllThinking() { return options.dropAllThinking?.() === true },
         ...options.onForeignThinking === undefined ? {} : { onForeignThinking: options.onForeignThinking },
       }),
       options.resolveContextRescue,
@@ -1483,6 +1820,44 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
     return defaultEffortFor(info, options.defaultThinkingEfforts?.() ?? {})
   }
 
+  /**
+   * The selector badge for one model: whatever promotion holds RIGHT NOW.
+   *
+   * WHY THE CLOCK IS READ HERE. `promos` rides along UNRESOLVED on the model
+   * entry precisely so the decision can be made where it is drawn (`src/promo.ts`
+   * explains why freezing it at parse time would leave "夜间折扣" on the row the
+   * next morning). `listModels()` is called when the host builds the catalog, so
+   * this is that "where it is drawn" moment on the host side.
+   *
+   * WHY A TABLE, AND WHEN IT COLLAPSES TO A STRING. The host resolves
+   * `badge.text` against the READER's locale (`ctx.locale.resolveText`), and this
+   * function runs in the host process, where the browser's language is not
+   * knowable. A table lets the host pick; a bare string forces one language on
+   * every user. `en` is mandatory in a table — one without it resolves to
+   * `undefined` and the chip disappears entirely.
+   *
+   * Most CN promotions publish NO English wording, so `en = labelEn ?? label`
+   * makes both entries identical and the value collapses to a bare string. That
+   * is deliberate: inventing English copy would be worse than showing the
+   * upstream's own Chinese wording to an English reader.
+   *
+   * ONLY THE PROMOTION GOES IN. The load level is a per-minute fact; see
+   * `listModels` for why it deliberately stays on this plugin's own rows.
+   */
+  const resolveModelBadge = (model: string): LlmModelBadge | undefined => {
+    const info = catalog.current().find(entry => entry.id === model)
+    if (info === undefined) return undefined
+    const promo = selectPromoBadge(info.promos, Date.now())
+    if (promo === undefined) return undefined
+    // The upstream's own wording, never invented copy: `label` is the region's
+    // wording and `labelEn` its English one when published.
+    const en = promo.badge.labelEn ?? promo.badge.label
+    const text = promo.badge.label === en
+      ? en
+      : { en, zh: promo.badge.label }
+    return { text, tone: promoBadgeTone(promo) }
+  }
+
   const adapter = new EffortNormalizingAdapter({
     profiles: () => profiles,
     auth: INERT_AUTH,
@@ -1492,7 +1867,7 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
     // itself via the store, so the secret never reaches upstream.
     resolveApiKey: async () => shim.token(),
     ...resolveAttachments === undefined ? {} : { resolveAttachments },
-  }, effortCapable, resolveDefaultEffort)
+  }, effortCapable, resolveDefaultEffort, resolveModelBadge)
 
   return {
     adapter,

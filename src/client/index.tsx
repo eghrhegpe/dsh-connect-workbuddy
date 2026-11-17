@@ -22,7 +22,7 @@
  * @module dsh-connect-workbuddy/client
  */
 
-import { WORKBUDDY_CARD_KEYS, WORKBUDDY_SETTINGS_NAMESPACE_CANDIDATES, WORKBUDDY_SETTINGS_NS, WORKBUDDY_USAGE_PATH, withWorkBuddyRegion } from '../status-paths.ts'
+import { WORKBUDDY_SETTINGS_NAMESPACE_CANDIDATES, WORKBUDDY_SETTINGS_NS, WORKBUDDY_SETTINGS_SECTION_ID, WORKBUDDY_SETTINGS_SECTION_ORDER, WORKBUDDY_USAGE_PATH, withWorkBuddyRegion } from '../status-paths.ts'
 import { createElement as h } from 'react'
 import type { JSX } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
@@ -38,16 +38,17 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { WorkBuddyCard } from './WorkBuddyCard.tsx'
 import type { WorkBuddyCardInjected } from './WorkBuddyCard.tsx'
 import { ComposerCreditsGate } from './ComposerCreditsGate.tsx'
-import { MODEL_LABEL_PRIORITY, WorkBuddyModelLabel } from './WorkBuddyModelLabel.tsx'
+import { MODEL_LABEL_PRIORITY, WORKBUDDY_PROVIDER_IDS, WorkBuddyModelLabel } from './WorkBuddyModelLabel.tsx'
+import { declaredSlotKind, modelLabelSeats, registerModelLabelSeats } from './model-label-seat.ts'
 import { CodebuddyLive } from './CodebuddyLive.tsx'
 import { selectQuotaNoticeClaim, WorkBuddyQuotaNotice } from './WorkBuddyQuotaNotice.tsx'
 import { en, zh } from './locales.ts'
 import type { WorkBuddySettingsKey } from './locales.ts'
-import { WORKBUDDY_PLUGIN_ICON } from './icon.ts'
-import { openPluginSettingsPage } from './settings-route.ts'
+import { PluginIcon } from './plugin-icon.tsx'
 import {
   setSidebarPanelWanted, sidebarPanelWanted, subscribeSidebarPanelWanted,
 } from './panel-switch.ts'
+import { openWorkBuddySettingsSection } from './settings-jump.ts'
 
 /**
  * The browser-side plugin context this entry needs.
@@ -87,6 +88,127 @@ export const name = 'dsh-connect-workbuddy-client'
 export const inject = ['slots', 'locale']
 
 /** Register card copy and the WorkBuddy card under Plugin configuration. */
+/**
+ * Report whether the model-picker label slot landed.
+ *
+ * The slot is a `single` cell declared as a CHILD of `conversation.input.model`,
+ * so the host calls our inject callback only once that parent entry mounts. Two
+ * failures follow, and neither is visible on the page:
+ *
+ *   1. `register()` threw — another claim at the same priority.
+ *   2. The callback never ran — the parent never mounted. Nothing throws, the
+ *      disposer list is simply one shorter, and the picker shows no badges.
+ *
+ * Case 2 is why this exists: it produced NO trace of any kind. The state is
+ * published on `window` (so a person can inspect it without reproducing the
+ * symptom) and a failure is warned about exactly once per rebind. A healthy
+ * load stays silent — a warning that fires when nothing is wrong stops being
+ * read.
+ *
+ * Exported for the test. Called from `rebindSlots` (once, before the inject
+ * callback exists) and again from inside the inject callback (the only place
+ * that can observe a DEFERRED refusal or a late-arriving `slotKind`). Two
+ * callers, one state object: the later call always supersedes the earlier, and
+ * the warning is deduplicated so one failure still produces one line.
+ *
+ * @param state - What the registration path recorded.
+ * @param target - Where to publish; defaults to the global object.
+ * @returns The published view, or `undefined` when there is no global to
+ *          publish onto (server rendering, a bare test).
+ */
+/**
+ * One word for the state of the model-label registration.
+ *
+ * The four outcomes need DIFFERENT fixes, and three of them look identical from
+ * the picker (no badges):
+ *
+ *   not-reached       the client half never reached registration — a boot or
+ *                     composition problem, nothing to do with the slot.
+ *   parent-not-mounted  we asked, the host never called back: the parent entry
+ *                     (`conversation.input.model`) is not mounted, so the child
+ *                     cell does not exist yet.
+ *   failed            `register()` threw (a same-priority claim).
+ *   claimed           it landed; if badges are still missing the cause is
+ *                     downstream (render or CSS), not here.
+ *
+ * @param state - What the registration path recorded.
+ * @returns The verdict word.
+ */
+export function modelLabelVerdictOf(state: {
+  injectRanAt?: number | undefined
+  failure?: string | undefined
+  askedAt?: number | undefined
+  dispose?: (() => void) | undefined
+}): 'failed' | 'claimed' | 'not-reached' | 'parent-not-mounted' {
+  if (state.failure !== undefined) return 'failed'
+  if (state.injectRanAt !== undefined) return 'claimed'
+  // No ask at all: the code never got this far.
+  if (state.askedAt === undefined) return 'not-reached'
+  // It asked; the host never called back.
+  return 'parent-not-mounted'
+}
+
+export function publishModelLabelState(
+  state: {
+    injectRanAt?: number | undefined
+    failure?: string | undefined
+    dispose?: (() => void) | undefined
+    askedAt?: number | undefined
+    rebinds?: number | undefined
+    slotKind?: string | undefined
+    seats?: number | undefined
+  },
+  target: { warn?: (message: string) => void } & Record<string, unknown> = globalThis as never,
+): Record<string, unknown> | undefined {
+  const view = {
+    verdict: modelLabelVerdictOf(state),
+    injectRanAt: state.injectRanAt,
+    askedAt: state.askedAt,
+    rebinds: state.rebinds,
+    failure: state.failure,
+    claimed: state.dispose !== undefined,
+    /**
+     * Which shape the host's declaration allowed, and how many seats were
+     * claimed for it.
+     *
+     * Without these two the picker has ONE symptom ("no badges") for two very
+     * different situations: a `single` host where an equal-priority rival won
+     * the cell, and a `keyed` host where a provider id was missed. `slotKind`
+     * says which contract was in force; `seats` says what this plugin did with
+     * it. `<provider count>` on a keyed host and `1` on a single host are the
+     * only healthy pairs.
+     */
+    slotKind: state.slotKind,
+    seats: state.seats,
+    at: Date.now(),
+  }
+  try {
+    target['__dshWorkBuddyModelLabel__'] = view
+  } catch {
+    // A frozen global, or no global at all: the console line below is still
+    // worth attempting, so this is not fatal.
+    return undefined
+  }
+  if (state.failure !== undefined) {
+    // ONCE PER FAILURE, not once per publish. This function now runs from two
+    // places — `rebindSlots` and the inject callback — and the callback is the
+    // one that can actually observe a deferred refusal, so both paths reach
+    // here. Warning on every call would print the same message twice for one
+    // failure, which is exactly the "a warning that fires when nothing is new
+    // stops being read" problem the header of this function warns about.
+    const warned = (target as { __dshWorkBuddyModelLabelWarned__?: string })
+    if (warned.__dshWorkBuddyModelLabelWarned__ !== state.failure) {
+      try {
+        target.warn?.(
+          '[dsh-connect-workbuddy] the model-picker badges could not be registered: ' + state.failure,
+        )
+        warned.__dshWorkBuddyModelLabelWarned__ = state.failure
+      } catch { /* a console that throws must not take the slots with it */ }
+    }
+  }
+  return view
+}
+
 export function apply(ctx: WorkBuddyClientContext): void {
   try {
     const namespace = 'settings.workbuddy'
@@ -101,15 +223,36 @@ export function apply(ctx: WorkBuddyClientContext): void {
     const softGet = (name: string): unknown => (ctx as unknown as { get(name: string): unknown }).get(name)
 
     /**
-     * Open this plugin's settings page, as the credits panel's header control
-     * asks for it.
+     * The credits popover's header button: open 设置 → WorkBuddy.
      *
-     * Defined here because this is the only place with a service probe into the
-     * Host; the whole route lives in `settings-route.ts` so it has one home and
-     * its own test. The probe runs per press, which is why this is a function
-     * and not a captured answer.
+     * ALWAYS A FUNCTION, never `undefined`, and it takes no route value at
+     * creation time: it reads the store seat per press and otherwise drives the
+     * shell's real chrome (see `settings-jump.ts`). That matters because the
+     * readout only renders the button when this is present, and the first
+     * `registerAllSlots()` happens before most of `apply` has finished — a
+     * route captured from `ctx.get('layout')` at that moment is `undefined` on
+     * a host whose layout plugin applies later, and the renderer caches
+     * `inject()` results by entry identity, so nothing would ever correct it.
+     *
+     * The `onGiveUp` fallback asks the plugin manager for this bundle's page,
+     * so an unrecognisable shell still lands somewhere useful.
      */
-    const onOpenSettings = (): boolean => openPluginSettingsPage(softGet)
+    const openSettingsSection = (): boolean => openWorkBuddySettingsSection({
+      label: () => t('nav.panel'),
+      // Route 1: the settings shell's store seat, which opens the dialog ON this
+      // plugin's section in one call. Probed per press (not captured here)
+      // because the sidebar bundle's apply order is not ours to assume.
+      get: softGet,
+      onGiveUp: () => {
+        // Last resort: the plugin manager's bundle page, which at least names
+        // the plugin and offers install/uninstall. Soft-probed, and its absence
+        // is simply a no-op.
+        const navigation = softGet('pluginNavigation') as { openBundle?: (name: string) => void } | undefined
+        if (navigation !== undefined && typeof navigation.openBundle === 'function') {
+          try { navigation.openBundle('dsh-connect-workbuddy') } catch { /* fallback failed: no-op */ }
+        }
+      },
+    })
 
     let settingsScope: WorkBuddyCardInjected['settingsScope'] | undefined
     const forms = softGet('configForms') as
@@ -127,33 +270,101 @@ export function apply(ctx: WorkBuddyClientContext): void {
     // there is no fallback to bind.
 
     /**
-     * Register one card slot; returns its disposer, or undefined if it failed.
+     * Register this plugin's page — and its nav glyph — in the Settings panel.
      *
-     * `ctx.slots.inject(name, …)` resolves as soon as the slot is DECLARED (the
-     * Plugins page declares all three ledgers — `plugins.item`,
-     * `plugins.bundle.config`, `plugins.row.config` — as children of its own
-     * registration), and is otherwise queued until a later declaration. So a
-     * registration here is not lost just because the page has not mounted yet.
+     * ## Why one callback rather than two
+     *
+     * `settings.section` drives the nav row; `settings.section.icon` is rendered
+     * by the shell as `renderSlot('settings.section.icon', …, { only: row.id })`,
+     * so the glyph's cell is only meaningful while the page's id exists.
+     * Registering both from the same `inject` callback makes the pairing
+     * structural: the page's declaration is what makes the glyph addressable at
+     * all, and Cordis disposes both with this fiber.
+     *
+     * ## Why there is NO capability probe
+     *
+     * `ctx.slots.inject(name, …)` already IS the probe. It waits for the
+     * declaration and runs its callback once the slot exists; on a host that
+     * never declares `settings.section` it does nothing at all — no throw, no
+     * queued-forever registration. A probe built on anything else (a version
+     * string, an accessor the service may not expose) turns "not supported
+     * here" into "never registers anywhere", which is how a page nobody can see
+     * ships with no error at all. Let the host answer.
+     *
+     * `WorkBuddyCard` is registered with `surface: 'settings'`: the shell owns
+     * the panel chrome (title, close), so the card drops its own collapse and
+     * back affordances and keeps only its content.
      */
-    const registerCard = (slotName: string, key: string): (() => void) | undefined => {
+    const registerSettingsSection = (): (() => void) | undefined => {
       try {
-        return ctx.slots.inject(slotName as never, () => (ctx.slots as unknown as {
-          register(
-            options: { name: string; key: string; priority: number; inject: () => WorkBuddyCardInjected },
-            component: unknown,
-          ): () => void
-        }).register({
-          name: slotName,
-          key,
-          priority: 30,
-          inject: () => settingsScope === undefined
-            ? { t }
-            : { t, settingsScope },
-        }, WorkBuddyCard))
+        return ctx.slots.inject('settings.section' as never, () => {
+          const disposers: Array<() => void> = []
+          const injected = (): WorkBuddyCardInjected & { surface: 'settings' } =>
+            settingsScope === undefined
+              ? { t, surface: 'settings' as const }
+              : { t, settingsScope, surface: 'settings' as const }
+
+          disposers.push((ctx.slots as unknown as {
+            register(
+              options: {
+                name: string
+                id: string
+                order: number
+                label: () => string
+                locale: string
+                inject: () => WorkBuddyCardInjected & { surface: 'settings' }
+              },
+              component: unknown,
+            ): () => void
+          }).register({
+            name: 'settings.section',
+            id: WORKBUDDY_SETTINGS_SECTION_ID,
+            order: WORKBUDDY_SETTINGS_SECTION_ORDER,
+            label: () => t('nav.panel'),
+            locale: namespace,
+            inject: injected,
+          }, WorkBuddyCard))
+
+          // The glyph, addressed by the SAME id. A separate `inject` call is
+          // correct here (its own slot, its own declaration); the pairing that
+          // matters is the id, and it is the same constant in both.
+          try {
+            const iconInject = ctx.slots.inject('settings.section.icon' as never, () => {
+              const iconDisposer = (ctx.slots as unknown as {
+                register(options: { name: string; id: string; locale: string }, component: unknown): () => void
+              }).register({
+                name: 'settings.section.icon',
+                id: WORKBUDDY_SETTINGS_SECTION_ID,
+                locale: namespace,
+              }, (iconProps: { size?: number; active?: boolean } | undefined) => {
+                // The shell asks for a square edge and passes whether this row
+                // is the selected one; honouring both keeps the glyph on the
+                // same rhythm as the built-in rows' own icons.
+                const edge = typeof iconProps?.size === 'number' ? iconProps.size : 16
+                return h(PluginIcon, {
+                  size: edge,
+                  className: 'dsm-workbuddy-nav-icon',
+                  style: { borderRadius: '4px', display: 'block', opacity: iconProps?.active === false ? 0.75 : 1 },
+                })
+              })
+              disposers.push(iconDisposer)
+              return iconDisposer
+            })
+            if (typeof iconInject === 'function') disposers.push(iconInject)
+          } catch (error: unknown) {
+            // The page is the feature; the glyph is decoration. A host that
+            // declares the section but not its icon seat must still get a page.
+            console.error('[dsh-connect-workbuddy] settings nav icon failed to register (page unaffected):', error)
+          }
+
+          return () => {
+            for (const dispose of disposers) {
+              try { dispose() } catch { /* already disposed by the slot service */ }
+            }
+          }
+        })
       } catch (error: unknown) {
-        // Isolated per slot on purpose: a failed registration must never take
-        // the other slots down with it.
-        console.error(`[dsh-connect-workbuddy] card slot "${slotName}" failed to register (host provider unaffected):`, error)
+        console.error('[dsh-connect-workbuddy] settings section failed to register (host provider unaffected):', error)
         return undefined
       }
     }
@@ -200,15 +411,16 @@ export function apply(ctx: WorkBuddyClientContext): void {
           order: 4,
           locale: namespace,
           // `settingsScope` rides along so the gate can honor the card's
-          // per-region switch without a second writer.
-          //
-          // `onOpenSettings` is a THUNK, not the answer: the service it reaches
-          // (`pluginNavigation`) belongs to the Plugins bundle, which may apply
-          // after this one, so the probe must run when the user presses and not
-          // when this slot registers. See `settings-route.ts`.
-          inject: () => settingsScope === undefined
-            ? { t, position: 'composer' as const, onOpenSettings }
-            : { t, position: 'composer' as const, settingsScope, onOpenSettings },
+          // per-region switch without a second writer. `onOpenSettings` is the
+          // popover's header button: it opens the plugin's own `main` panel, so
+          // the reader reaches the WIDE layout from wherever they are instead of
+          // being sent to a second, differently-shaped copy in Settings.
+          inject: () => ({
+            t,
+            position: 'composer' as const,
+            ...settingsScope === undefined ? {} : { settingsScope },
+            onOpenSettings: openSettingsSection,
+          }),
         }, ComposerCreditsGate))
       } catch (error: unknown) {
         console.error('[dsh-connect-workbuddy] composer credits slot failed to register (host provider unaffected):', error)
@@ -246,6 +458,18 @@ export function apply(ctx: WorkBuddyClientContext): void {
      * ordering, the measured evidence, and the deliberate absence of any
      * inter-plugin coordination (project invariant, `docs/DESIGN.md` §零).
      *
+     * HOW MANY SEATS, AND WHY THAT IS READ AT MOUNT. `single` holds one cell, so
+     * exactly one registration is legal there. A `keyed` host gives each
+     * `options.key` its own cell, and one cell per provider id is what this
+     * plugin actually wants: it then draws its OWN rows and nothing else, qoder
+     * and trae stop sharing a cell with it, and a provider with no contribution
+     * falls through to the host's own fallback. Which of the two shapes is
+     * legal is the HOST's declaration, not this plugin's choice, so the kind is
+     * read from `ctx.slots.spec(...)` at mount and the seat list is derived from
+     * it (`./model-label-seat.ts`). One build therefore serves both lines — and
+     * a host that cannot be inspected gets the single seat, which is what every
+     * released version of this plugin already does.
+     *
      * THE COST IS PAID ON ANOTHER PLUGIN'S ROWS, and it is worth stating where
      * the registration happens: holding this cell means the host's own
      * `dsh-client-ui-deepseek-model-label-1017` badge is NOT rendered on the
@@ -253,19 +477,139 @@ export function apply(ctx: WorkBuddyClientContext): void {
      * to fix by inspecting the slot ledger — it is the price of §零, recorded in
      * `docs/DESIGN.md` and argued in the 5.8.2 CHANGELOG. Issue #138 is a user
      * meeting that price for the first time; the disposition is to state it
-     * plainly rather than to coordinate at runtime.
+     * plainly rather than to coordinate at runtime. On a `keyed` host that price
+     * is not paid at all: each provider keeps its own cell, so 1017's badge
+     * returns to the DeepSeek rows without anyone negotiating.
      */
+    /**
+     * WHY THIS RECORDS AN OUTCOME, not just a disposer.
+     *
+     * Claiming the cell can fail in two DIFFERENT ways and both are silent:
+     *
+     *  1. `register()` throws — a `single` slot with another claim at the same
+     *     priority. The catch logs, the page looks fine, the badges are gone.
+     *  2. `inject()` never runs — the slot is declared as a child of
+     *     `conversation.input.model`, so the host only calls back once THAT
+     *     entry mounts. If it never mounts (a session-less surface, an older
+     *     host, a renamed parent), nothing throws at all: the callback simply
+     *     does not happen and the disposer list stays one shorter.
+     *
+     * Case 2 left no trace of any kind, which is why this plugin could look
+     * healthy while the picker showed no badges. Recording the timestamp of the
+     * callback and the reason for a failure turns "did it land?" from a guess
+     * into a fact the diagnostics row can print.
+     */
+    const modelLabelState: {
+      /** Set inside the inject callback: the host called us for this slot. */
+      injectRanAt?: number
+      /** Set when `register()` threw. */
+      failure?: string
+      /** The disposer, when the host eventually asked for the cell. */
+      dispose?: (() => void) | undefined
+      /**
+       * Set the moment `registerModelLabel()` is CALLED, before the host has a
+       * chance to answer.
+       *
+       * This exists so the published view can tell three states apart instead of
+       * two. Without it, "the plugin never got this far" and "the plugin asked
+       * and the host never answered" both publish `undefined`, and those need
+       * completely different fixes.
+       */
+      askedAt?: number
+      /** How many times `rebindSlots` has run — proves the client half booted. */
+      rebinds?: number
+      /**
+       * The kind the running host declared for the label slot, as read at mount.
+       *
+       * `undefined` means the host did not answer the inspection (an older line
+       * without `spec()`, or a throw) — NOT that the slot is missing. The
+       * published view needs it because "we registered one seat on a keyed host"
+       * and "we registered two seats on a single host" are different bugs that
+       * look identical from the picker.
+       */
+      slotKind?: string
+      /** How many registrations this plugin made for the slot. */
+      seats?: number
+    } = {}
+    /** The verdict for the console line (see `modelLabelVerdictOf`). */
+    const modelLabelVerdict = (): string => modelLabelVerdictOf(modelLabelState)
     const registerModelLabel = (): (() => void) | undefined => {
-      try {
-        return ctx.slots.inject('conversation.input.model.label' as never, () => (ctx.slots as unknown as {
-          register(options: { name: string, priority: number }, component: unknown): () => void
-        }).register(
-          { name: 'conversation.input.model.label', priority: MODEL_LABEL_PRIORITY },
-          WorkBuddyModelLabel,
-        ))
-      } catch (error: unknown) {
+      modelLabelState.askedAt = Date.now()
+      /**
+       * The refusal path, shared by the eager and the deferred call.
+       *
+       * REPUBLISHES, and that is not cosmetic. `rebindSlots` publishes once, and
+       * on the normal boot it publishes BEFORE this callback exists: `inject()`
+       * defers the callback until `conversation.input.model` mounts, so the
+       * published view is a snapshot of a registration that has not happened
+       * yet. Without this line the failure lands in a state object that nothing
+       * reads again, and `window.__dshWorkBuddyModelLabel__` keeps
+       * `failure: undefined` with verdict `parent-not-mounted` — the exact
+       * opposite of the truth, in the surface built to state it.
+       */
+      const refuse = (error: unknown): undefined => {
+        const message = error instanceof Error ? error.message : String(error)
+        modelLabelState.failure = message
         console.error('[dsh-connect-workbuddy] model label slot failed to register (host provider unaffected):', error)
+        publishModelLabelState(modelLabelState)
         return undefined
+      }
+      try {
+        return ctx.slots.inject('conversation.input.model.label' as never, () => {
+          // THIS LINE IS THE EVIDENCE. The host calls back only after
+          // `conversation.input.model` has mounted and declared the child cell;
+          // if the row never appears, the callback never runs and NOTHING throws
+          // (see the note above `modelLabelState`).
+          modelLabelState.injectRanAt = Date.now()
+          // The KIND is the host's declaration, read from the live registry — a
+          // plugin's `SlotMap` augmentation describes what this build hopes for,
+          // not what the running host declared. See `modelLabelSeats`.
+          const kind = declaredSlotKind(ctx.slots, 'conversation.input.model.label')
+          const seats = modelLabelSeats({
+            name: 'conversation.input.model.label',
+            kind,
+            providerIds: WORKBUDDY_PROVIDER_IDS,
+            priority: MODEL_LABEL_PRIORITY,
+          })
+          const registry = ctx.slots as unknown as {
+            register(
+              options: { name: string, priority: number, key?: string },
+              component: unknown,
+            ): () => void
+          }
+          // ATOMIC: 2–3 seats, any one of which can be refused. A plain `.map()`
+          // would strand the seats that already landed (their disposers would
+          // die with the thrown array), leaving live cells nothing can release —
+          // see `registerModelLabelSeats`.
+          //
+          // THE CATCH IS INSIDE THE CALLBACK, on purpose. `inject()` does not
+          // necessarily run its callback now: when the slot is not declared yet
+          // it subscribes and runs it LATER, and a later throw is re-thrown by
+          // the renderer's own `changed()` handler out of a `queueMicrotask`,
+          // where no call-site try/catch can reach it — the user gets a renderer
+          // error banner on the first paint after a restart. Keeping the catch
+          // here turns every refusal into the log line and the diagnostics state
+          // that exist to explain it. (Trae paid for this lesson in issue #74;
+          // the seat list is 2 entries now, so a refusal is twice as reachable.)
+          try {
+            const dispose = registerModelLabelSeats(seats, seat => registry.register(seat, WorkBuddyModelLabel))
+            modelLabelState.slotKind = kind ?? 'unknown'
+            modelLabelState.seats = seats.length
+            // Republish for the same reason `refuse` does: the one publish in
+            // `rebindSlots` runs before a deferred callback ever executes, so
+            // without this the two fields above would never reach `window`.
+            publishModelLabelState(modelLabelState)
+            return dispose
+          } catch (error: unknown) {
+            refuse(error)
+            // The callback's contract is a disposer, never `undefined`.
+            return () => {}
+          }
+        })
+      } catch (error: unknown) {
+        // Only reachable when `inject()` itself throws, i.e. the slot is not
+        // declared at all on this host.
+        return refuse(error)
       }
     }
 
@@ -279,14 +623,7 @@ export function apply(ctx: WorkBuddyClientContext): void {
      */
     function WorkBuddyPanelIcon(props: { size?: number }): JSX.Element {
       const edge = typeof props.size === 'number' && props.size > 0 ? props.size : 16
-      return h('img', {
-        className: 'dsm-workbuddy-panel-icon',
-        src: WORKBUDDY_PLUGIN_ICON,
-        alt: '',
-        width: edge,
-        height: edge,
-        'aria-hidden': 'true',
-      })
+      return h(PluginIcon, { className: 'dsm-workbuddy-panel-icon', size: edge })
     }
 
     /**
@@ -309,13 +646,88 @@ export function apply(ctx: WorkBuddyClientContext): void {
      * affordance instead of blocking the whole plugin (the same degradation the
      * card already promises for a missing settings form).
      */
-    const registerPanel = (): Array<() => void> => {
-      const PANEL_ID = 'dsh-connect-workbuddy'
-      const disposers: Array<() => void> = []
-      const backToConversation = (): void => {
-        const layout = softGet('layout') as { selectPanel?: (id: string | null) => void } | undefined
-        if (layout !== undefined && typeof layout.selectPanel === 'function') layout.selectPanel(null)
+    /**
+     * The `main` key this plugin's full page is registered under.
+     *
+     * Also the id the composer readout asks `layout.selectPanel` for, so the two
+     * cannot drift: a rename here that missed `openFullPage` below would leave a
+     * button that throws "main panel is not registered".
+     */
+    const PANEL_ID = 'dsh-connect-workbuddy'
+
+    /** Hand the centre column back to the conversation. */
+    const backToConversation = (): void => {
+      const layout = softGet('layout') as { selectPanel?: (id: string | null) => void } | undefined
+      if (layout !== undefined && typeof layout.selectPanel === 'function') layout.selectPanel(null)
+    }
+
+    /**
+     * Open the FULL page from anywhere in the plugin (the composer readout's
+     * button, and anything else that wants to send the reader there).
+     *
+     * The page is a `main` panel, so `layout.selectPanel` is the supported route
+     * and needs no private key of another bundle — unlike the old
+     * `openBundle('/plugins/…')` approach, which asked the Plugins page to
+     * select a bundle and only worked while that page's own service existed.
+     *
+     * IT THROWS WHEN THE KEY IS UNREGISTERED, by the host's own rule
+     * (`layout.selectPanel: main panel "…" is not registered`). That is why the
+     * `main` registration below is UNCONDITIONAL while the sidebar ROW is
+     * optional: the row claims a global nav seat and is off by default, but the
+     * page behind it has to exist for this function to be callable at all. The
+     * catch is here rather than in the caller so a stripped profile degrades to
+     * "the button does nothing" instead of an error inside a click handler.
+     *
+     * @returns whether the page was opened.
+     */
+    const openFullPage = (): boolean => {
+      const layout = softGet('layout') as { selectPanel?: (id: string | null) => void } | undefined
+      if (layout === undefined || typeof layout.selectPanel !== 'function') return false
+      try {
+        layout.selectPanel(PANEL_ID)
+        return true
+      } catch {
+        return false
       }
+    }
+
+    /**
+     * The full page: a `main` panel keyed by {@link PANEL_ID}.
+     *
+     * Registered ALWAYS, independently of the sidebar row. They used to share one
+     * lifetime, which made the page reachable only while the optional nav row was
+     * switched on — and the nav row is a global seat, off by default, that most
+     * users never turn on. The page is what the composer readout's button opens,
+     * so tying the two together meant that button could not exist.
+     */
+    const registerMainPage = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('main' as never, () => (ctx.slots as unknown as {
+          register(options: { name: string; key: string; locale: string; inject: () => WorkBuddyCardInjected & { surface: 'page'; backToConversation: () => void } }, component: unknown): () => void
+        }).register({
+          name: 'main',
+          key: PANEL_ID,
+          locale: namespace,
+          inject: () => settingsScope === undefined
+            ? { t, surface: 'page' as const, backToConversation }
+            : { t, settingsScope, surface: 'page' as const, backToConversation },
+        }, WorkBuddyCard))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-workbuddy] full page failed to register (host provider unaffected):', error)
+        return undefined
+      }
+    }
+
+    /**
+     * The OPTIONAL sidebar nav row that points at {@link registerMainPage}'s page.
+     *
+     * Separate from the page for the reason above: `sidebar.panellist` builds its
+     * rows from ENTRY METADATA (`usePanels`), so this is the only half that has to
+     * come and go with the switch. Registering the row is what makes the page
+     * reachable from the sidebar; the page itself exists either way.
+     */
+    const registerPanelRow = (): Array<() => void> => {
+      const disposers: Array<() => void> = []
       try {
         disposers.push(ctx.slots.inject('sidebar.panellist' as never, () => (ctx.slots as unknown as {
           register(options: { name: string; id: string; order: number; label: () => string; locale: string }, component: unknown): () => void
@@ -328,20 +740,6 @@ export function apply(ctx: WorkBuddyClientContext): void {
         }, WorkBuddyPanelIcon)))
       } catch (error: unknown) {
         console.error('[dsh-connect-workbuddy] sidebar panel row failed to register (host provider unaffected):', error)
-      }
-      try {
-        disposers.push(ctx.slots.inject('main' as never, () => (ctx.slots as unknown as {
-          register(options: { name: string; key: string; locale: string; inject: () => WorkBuddyCardInjected & { surface: 'page'; backToConversation: () => void } }, component: unknown): () => void
-        }).register({
-          name: 'main',
-          key: PANEL_ID,
-          locale: namespace,
-          inject: () => settingsScope === undefined
-            ? { t, surface: 'page' as const, backToConversation }
-            : { t, settingsScope, surface: 'page' as const, backToConversation },
-        }, WorkBuddyCard)))
-      } catch (error: unknown) {
-        console.error('[dsh-connect-workbuddy] sidebar panel page failed to register (host provider unaffected):', error)
       }
       return disposers
     }
@@ -375,7 +773,7 @@ export function apply(ctx: WorkBuddyClientContext): void {
       }
       panelDisposers = []
       if (!sidebarPanelWanted()) return
-      panelDisposers = registerPanel()
+      panelDisposers = registerPanelRow()
     }
 
     /**
@@ -409,9 +807,16 @@ export function apply(ctx: WorkBuddyClientContext): void {
           id: 'dsh-connect-workbuddy-stats-credits',
           order: 10,
           locale: namespace,
-          inject: () => settingsScope === undefined
-            ? { t, position: 'stats' as const, onOpenSettings }
-            : { t, position: 'stats' as const, settingsScope, onOpenSettings },
+          // The SAME injection as the composer seat, minus the position: both
+          // seats render the same component, so a prop wired into one and not
+          // the other makes a control appear or vanish depending on a setting
+          // that has nothing to do with it.
+          inject: () => ({
+            t,
+            position: 'stats' as const,
+            ...settingsScope === undefined ? {} : { settingsScope },
+            onOpenSettings: openSettingsSection,
+          }),
         }, ComposerCreditsGate))
       } catch (error: unknown) {
         console.error('[dsh-connect-workbuddy] stats credits slot failed to register (host provider unaffected):', error)
@@ -525,24 +930,32 @@ export function apply(ctx: WorkBuddyClientContext): void {
      * late-arriving namespace has to produce fresh registrations rather than a
      * mutated closure.
      *
-     * The card registers under EVERY spelling of its package name (see
-     * {@link WORKBUDDY_CARD_KEYS}): the Plugins page looks a
-     * configuration up by exact `key` equality against the inventory's package
-     * name, and a deployment is free to name the install row whatever it likes
-     * — issue #55 is exactly that mismatch, which renders an empty page and
-     * reports nothing at all.
+     * The configuration page is `settings.section` — ONE registration under an
+     * id this plugin owns, so there is no inventory name to match and no
+     * spelling to get wrong (see {@link WORKBUDDY_SETTINGS_SECTION_ID}). The
+     * former `plugins.bundle.config` / `plugins.row.config` pair is GONE with
+     * 5.19.0: the same configuration must not have two editing entries.
      */
     const registerAllSlots = (): Array<() => void> => [
-      ...WORKBUDDY_CARD_KEYS.map(key => registerCard('plugins.bundle.config', key)),
-      ...WORKBUDDY_CARD_KEYS.map(key => registerCard('plugins.row.config', `${key}#${key}`)),
+      registerSettingsSection(),
       registerComposerCredits(),
       registerStatsCredits(),
       registerCliLive(),
       registerQuotaNotice(),
-      registerModelLabel(),
-      // `registerPanel()` deliberately does NOT belong here: it is the one seat
-      // that is only registered while its opt-in switch is on, so it is owned by
-      // {@link syncPanelRegistration} instead of the always-on set above.
+      // Recorded, not just appended: `modelLabelState` is the only place that
+      // knows whether the host ever asked for the cell (see the publish block in
+      // `rebindSlots`).
+      (() => {
+        const dispose = registerModelLabel()
+        modelLabelState.dispose = dispose
+        return dispose
+      })(),
+      // The full PAGE is always-on: the composer readout's button opens it, and a
+      // `main` panel has to exist for `layout.selectPanel` to accept the key.
+      registerMainPage(),
+      // The sidebar NAV ROW alone is conditional, so it is owned by
+      // {@link syncPanelRegistration} rather than this list. It registers the row
+      // that points at the page above; the page does not depend on it.
     ].filter((disposer): disposer is () => void => disposer !== undefined)
 
     /**
@@ -574,6 +987,7 @@ export function apply(ctx: WorkBuddyClientContext): void {
         try { dispose() } catch { /* already disposed by the slot service */ }
       }
       liveDisposers = []
+      modelLabelState.rebinds = (modelLabelState.rebinds ?? 0) + 1
       liveDisposers = registerAllSlots()
       // Say what actually landed, once per rebind.
       //
@@ -583,17 +997,33 @@ export function apply(ctx: WorkBuddyClientContext): void {
       // did. A single line naming the count and where the settings form came
       // from turns the next occurrence into a one-look diagnosis:
       //
-      //   [dsh-connect-workbuddy] registered 5 slots (settings form: dsh-connect-workbuddy)
-      //   [dsh-connect-workbuddy] registered 5 slots (settings form: none — card is read-only)
+      //   [dsh-connect-workbuddy] registered 6 slots (settings form: bound, sidebar panel: off)
+      //   [dsh-connect-workbuddy] registered 6 slots (settings form: none — page is read-only, ...)
       //
       // Deliberately `console.info`, not `warn`/`error`: this is the healthy
       // path, and a warning-per-page-load would train users to ignore the one
       // channel that matters when something really is wrong.
+      // EXPOSE THE SLOT STATE ON `window`, and shout when the model label did
+      // not land.
+      //
+      // Why this exists: a `single` slot whose parent entry never mounts (or
+      // whose claim collides) fails SILENTLY — the picker simply has no badges,
+      // the page looks healthy, and there is nothing for the user to report
+      // except "it is not there". That is exactly the position a user was in
+      // when this was added. The two facts that identify the cause — did the
+      // inject callback ever run, and did `register()` throw — are known only
+      // here, so they are published rather than guessed at.
+      //
+      // `warn`, not `info`, and only on the broken path: a healthy load stays
+      // quiet, which is the only way a warning keeps meaning anything.
+      publishModelLabelState(modelLabelState)
       try {
         console.info(
           `[dsh-connect-workbuddy] registered ${String(liveDisposers.length)} slots `
-          + `(settings form: ${settingsScope === undefined ? 'none — card is read-only' : 'bound'}, `
-          + `sidebar panel: ${sidebarPanelWanted() ? 'on' : 'off'})`,
+          + `(settings form: ${settingsScope === undefined ? 'none — page is read-only' : 'bound'}, `
+          + `sidebar panel: ${sidebarPanelWanted() ? 'on' : 'off'}, `
+          + `model label: ${modelLabelVerdict()}`
+          + `${modelLabelState.failure === undefined ? '' : ` (${modelLabelState.failure})`})`,
         )
       } catch { /* a host without console must still get its slots */ }
       // The panel rides its OWN switch, so it is reconciled rather than listed:

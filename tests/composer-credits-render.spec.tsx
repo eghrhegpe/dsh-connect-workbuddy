@@ -423,6 +423,131 @@ describe('ComposerCredits panel follows the manual priority order', () => {
 })
 
 /**
+ * ISSUE #263 — the panel must say which balances are about to lapse.
+ *
+ * The reporter asked, pointing at dsh-connect-trae's amber banner:
+ * 「每个账号快要过期的积分能不能在账号里简单的表达出来」. The pool table already
+ * prints the amount per row, but an account that is not a pool member has no
+ * row there and the pool can be off entirely, so the panel is the one surface
+ * that speaks for EVERY account. The decision that constrains the shape is
+ * 5.20.22: the printed warning is the AMOUNT only, and the date lives on the
+ * row's title — a bare expiry date on every row was removed by request.
+ */
+describe('issue #263: the panel warns about credits that are about to lapse', () => {
+  /**
+   * 2026-11-19 08:05 on the MACHINE'S OWN clock.
+   *
+   * Built from LOCAL calendar fields on purpose. `formatShortClock` formats
+   * through `Intl` with no `timeZone`, so it prints the local wall clock: a
+   * fixture pinned to `Date.UTC(2026, 10, 19, 0, 5)` renders `08:05` on a
+   * machine in Asia/Shanghai and `00:05` on a CI runner in UTC. That is exactly
+   * how 5.24.9 shipped a red build — the assertion encoded the author's
+   * timezone. Same construction, same reason, as the 24-hour clock test in
+   * `pool-render.spec.tsx`.
+   */
+  const expiryAt = new Date(2026, 10, 19, 8, 5).getTime()
+
+  const soonAccounts = () => ({
+    accounts: [
+      // Lapsing, with an instant for the hover.
+      {
+        id: 'a-1',
+        accountName: 'A One',
+        selected: true,
+        credits: 1072,
+        expiringSoon: 300,
+        nearestExpiryMs: expiryAt,
+      },
+      // A balance, nothing lapsing — and a FUTURE instant, because
+      // `nearestExpiryMs` is the nearest expiry across ALL packages. Printing a
+      // warning off that date alone would announce an expiry that costs nothing.
+      { id: 'a-2', accountName: 'A Two', selected: false, credits: 300, expiringSoon: 0, nearestExpiryMs: new Date(2027, 0, 1).getTime() },
+      // Nothing measured: no balance, so no claim about lapsing either.
+      { id: 'a-3', accountName: 'A Three', selected: false },
+    ],
+  })
+
+  const open = async (): Promise<Mounted> => {
+    stubFetch((url) => ({ body: url.includes('account-credits') ? soonAccounts() : usageOf('cn', 1072) }))
+    // The shared `t` echoes `key|param=value`. That is exactly what this feature
+    // needs asserted: WHICH message the panel chose (the pool's own
+    // `row.poolCreditSoon`, so the two surfaces cannot drift) and the formatted
+    // figure it passed in.
+    const m = await mount(ComposerCredits as any, { t, provider: 'workbuddy' })
+    await m.click(m.buttons()[0] as Element)
+    await m.settle()
+    return m
+  }
+
+  /** The credits cell of the row naming `name`. */
+  const cellOf = (name: string): Element | undefined =>
+    Array.from(document.body.querySelectorAll('.dsm-workbuddy-composer-panel-table tbody tr'))
+      .find(row => row.querySelector('.dsm-workbuddy-composer-panel-name')?.textContent === name)
+      ?.querySelector('td.dsm-workbuddy-composer-panel-num') ?? undefined
+
+  it('prints the lapsing AMOUNT beside the balance it belongs to', async () => {
+    const m = await open()
+    const cell = cellOf('A One')
+    // The same key the pool table prints for the same measurement: one fact, one
+    // wording, on both surfaces.
+    expect(cell?.querySelector('.dsm-workbuddy-composer-panel-soon')?.textContent)
+      .toBe('row.poolCreditSoon|count=300')
+    // And the balance it annotates is still there in the same cell.
+    expect(cell?.textContent).toContain('1,072')
+    await m.unmount()
+  })
+
+  it('says nothing on a row with nothing lapsing, even when a date exists', async () => {
+    // The regression this pins: keying the warning off `nearestExpiryMs` would
+    // print a warning on a healthy row, because that figure is the nearest
+    // expiry across ALL packages and is present whenever any package expires.
+    const m = await open()
+    expect(cellOf('A Two')?.querySelector('.dsm-workbuddy-composer-panel-soon') ?? undefined).toBeUndefined()
+    await m.unmount()
+  })
+
+  it('says nothing on a row whose balance was never measured', async () => {
+    // An unmeasured account renders "—" and must not claim its credits are safe
+    // (expiringSoon: 0) nor that they are lapsing.
+    const m = await open()
+    expect(cellOf('A Three')?.textContent).toContain('—')
+    expect(cellOf('A Three')?.querySelector('.dsm-workbuddy-composer-panel-soon') ?? undefined).toBeUndefined()
+    await m.unmount()
+  })
+
+  it('keeps the expiry INSTANT off the printed row and on the title', async () => {
+    // 5.20.22 removed a plain date line from every row. The date must therefore
+    // be reachable but never printed: the row's `title` carries it, in the same
+    // 24-hour `MM/DD HH:mm` form the rest of the panel uses.
+    const m = await open()
+    const row = Array.from(document.body.querySelectorAll('.dsm-workbuddy-composer-panel-table tbody tr'))
+      .find(node => node.querySelector('.dsm-workbuddy-composer-panel-name')?.textContent === 'A One')
+    const title = row?.getAttribute('title') ?? ''
+    expect(title, 'the instant belongs in the title').toContain('composer.creditSoonHint|time=')
+    // A real formatted instant, not a placeholder: the fixture is a LOCAL 08:05,
+    // so these digits hold in every timezone. Only the separator between date
+    // and time is locale-dependent (`11/19, 08:05` under en-US, `11/19 08:05`
+    // under zh-CN), so it is optional rather than pinned — the same rule the
+    // 24-hour clock test in `pool-render.spec.tsx` follows.
+    expect(title, 'and must be a real time').toMatch(/11\/19[,、]?\s?08:05/u)
+    // The assertion with teeth for the clock CYCLE: `hourCycle: 'h23'` is the
+    // only thing keeping a meridiem off screen, and 08:05 is the one time of day
+    // a 12-hour clock would still render as `08:05` — so this, not the digits,
+    // is what pins the format.
+    expect(title, 'a 24-hour clock, never AM/PM').not.toMatch(/08:05[ \u00a0]?(?:AM|PM)/u)
+    expect(row?.textContent, 'but never on the row itself').not.toContain('composer.creditSoonHint')
+    // The instant must be tied to the WARNING, not merely to the presence of a
+    // date: "A Two" has a future expiry and nothing lapsing, and it must not
+    // whisper an expiry the user is not losing anything to.
+    const quiet = Array.from(document.body.querySelectorAll('.dsm-workbuddy-composer-panel-table tbody tr'))
+      .find(node => node.querySelector('.dsm-workbuddy-composer-panel-name')?.textContent === 'A Two')
+    expect(quiet?.getAttribute('title') ?? '', 'nothing lapsing means nothing to whisper')
+      .not.toContain('composer.creditSoonHint')
+    await m.unmount()
+  })
+})
+
+/**
  * The panel and the pool card must agree about AVAILABILITY, not just order.
  *
  * The reported symptom: the card said "被限流 · 10/19 01:32 之后可再用" with an
@@ -686,6 +811,35 @@ describe('ComposerCredits panel agrees with the pool card about availability', (
       .find(tr => (tr.querySelector('.dsm-workbuddy-composer-panel-name')?.textContent ?? '') === name)
     expect(rowOf('A Two')!.className, 'the highlight follows the same answer as the label').toContain('row-current')
     expect(rowOf('A One')!.className ?? '', 'the saved choice is not highlighted').not.toContain('row-current')
+    await m.unmount()
+  })
+
+  it('stops claiming a refusal once the stated instant has passed', async () => {
+    // THE OWNER'S SCREENSHOT, in the panel: a green dot, green 「当前选用」, and an
+    // amber 「恢复时间已到 · 待复核」 under the same name.
+    //
+    // The pool re-admits an account the moment its stated instant passes
+    // (`exclusionOf`), so by the time this row is drawn there is NO live refusal
+    // to report — and the plugin re-tests the account by itself. Painting the dot
+    // red here would be the same mistake in the other direction: a refusal with
+    // nothing beside it, contradicting the pool that already lifted it.
+    const expired = (): Record<string, unknown> => {
+      const base = poolUsage() as { pool: { accounts: Record<string, unknown>[] } }
+      base.pool.accounts[1] = {
+        accountId: 'a-2',
+        accountName: 'A Two',
+        credits: 300,
+        current: false,
+        member: true,
+        // `excludedBy` is ABSENT: that is what the Host sends once the instant
+        // passes, and it is why this case is not the same as the one above.
+        probe: { outcome: 'rate-limited', atMs: Date.now() - 3_600_000, retryAtMs: Date.now() - 60_000 },
+      }
+      return base
+    }
+    const m = await openPanel(expired)
+    expect(dotOf('A Two')!.className, 'nothing is being refused any more').toContain('panel-dot-unknown')
+    expect(markOf('A Two') ?? '', 'and no sentence claims otherwise').not.toContain('row.poolRetryExpired')
     await m.unmount()
   })
 
@@ -992,5 +1146,60 @@ describe('issue #108: a long reason mark must not be clipped mid-sentence', () =
     const rule = /\.dsm-workbuddy-composer-panel-mark\{([^}]*)\}/.exec(WORKBUDDY_COMPOSER_CSS)?.[1] ?? ''
     expect(rule, 'the mark must set its own whitespace').toContain('white-space:normal')
     expect(rule, 'and must break inside a CJK run').toContain('overflow-wrap:anywhere')
+  })
+})
+
+/**
+ * THE HEADER'S PAGE BUTTON.
+ *
+ * It opens this plugin's own `main` panel — the WIDE layout — because that is
+ * the layout the accounts table needs. (An earlier 5.19.0 revision removed the
+ * button on the belief that no public API could land on a configuration
+ * surface; the wide page is reachable through `layout.selectPanel`, and the
+ * entry registers it unconditionally, so the button is back.)
+ */
+describe('the panel header\'s page button', () => {
+  it('is absent when the entry offers no route', async () => {
+    // A control that cannot do what it says is worse than one that is not there.
+    stubFetch(() => ({ body: usageOf('cn', 100) }))
+    const m = await render({ provider: 'workbuddy' })
+    await m.click(m.buttons()[0] as Element)
+    await m.settle()
+    expect(document.body.querySelector('.dsm-workbuddy-composer-panel-settings')).toBeNull()
+  })
+
+  it('calls the route and closes the panel on success', async () => {
+    stubFetch(() => ({ body: usageOf('cn', 100) }))
+    let opened = 0
+    const m = await render({ provider: 'workbuddy', onOpenSettings: () => { opened += 1; return true } })
+    await m.click(m.buttons()[0] as Element)
+    await m.settle()
+
+    const button = document.body.querySelector<HTMLButtonElement>('.dsm-workbuddy-composer-panel-settings')
+    expect(button, 'the page button is not rendered').not.toBeNull()
+    button?.click()
+    await m.settle()
+
+    expect(opened, 'the route was never asked').toBe(1)
+    // The panel is portaled and floats over the composer; navigating does not
+    // remove it, so leaving it open would park this table on the page the user
+    // just asked for.
+    expect(document.body.querySelector('.dsm-workbuddy-composer-panel'), 'the panel stayed open over the page')
+      .toBeNull()
+  })
+
+  it('reports a host with no route instead of silently doing nothing', async () => {
+    stubFetch(() => ({ body: usageOf('cn', 100) }))
+    const m = await render({ provider: 'workbuddy', onOpenSettings: () => false })
+    await m.click(m.buttons()[0] as Element)
+    await m.settle()
+
+    document.body.querySelector<HTMLButtonElement>('.dsm-workbuddy-composer-panel-settings')?.click()
+    await m.settle()
+
+    expect(panelText(), 'a press that changes nothing reads as a broken button')
+      .toContain('composer.openSettingsFailed')
+    // And the panel stays open: the user needs to see the explanation.
+    expect(document.body.querySelector('.dsm-workbuddy-composer-panel')).not.toBeNull()
   })
 })

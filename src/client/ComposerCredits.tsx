@@ -36,6 +36,7 @@ import { applyManualOrder, readOrderAccountIds } from './manual-order'
 import {
   availabilityLine,
   availabilityMark,
+  formatShortClock,
   stateTone,
   testRowOf,
   withTestRow,
@@ -45,6 +46,8 @@ import {
   WORKBUDDY_ACCOUNT_CREDITS_PATH,
   WORKBUDDY_POOL_PATH,
   WORKBUDDY_USAGE_PATH,
+  WORKBUDDY_POLL_INTERVALS_MS,
+  WORKBUDDY_DEFAULT_POLL_INTERVAL_MS,
   withWorkBuddyRegion,
   withWorkBuddyRegionAndAction,
 } from '../status-paths.ts'
@@ -87,27 +90,27 @@ if (typeof document !== 'undefined') {
 export const COMPOSER_CREDITS_REFRESH_INTERVAL_MS = 300_000
 
 /**
- * Refresh period for the panel's per-account table, while it stays open.
+ * The FALLBACK refresh period for the panel's per-account table.
  *
- * Deliberately NOT the readout's five minutes. The table carries two things,
- * and the faster-moving one decides the cadence:
+ * The panel no longer owns a cadence: it reads `pollIntervalMs` off the usage
+ * document, which is the same number the pool card arms. That is the fix for the
+ * original complaint — two surfaces disagreeing about one account — and it is
+ * strictly better than the old arrangement, where this constant happened to
+ * equal the card's hard-coded 60 s and only STAYED equal as long as nobody
+ * changed either one.
  *
- *  - the balance, which barely moves, and
- *  - each account's `excludedBy` ("被限流" / "模型繁忙"), which is derived from
- *    the pool's own cooldowns — and the SHORTEST of those is the model-scoped
- *    two-minute throttle (`MODEL_BUSY_COOLDOWN_MS`).
+ * This value is what the timer uses before any document has landed (the panel
+ * opened on a cold card), and it is deliberately the Host's default so the first
+ * interval is never armed at something like `0`.
  *
- * At five minutes the table could state an account is 模型繁忙 long after the
- * upstream let it serve again, and the pool card — which polls every 60 s
- * (`POLL_INTERVAL_MS` in `WorkBuddyCard.tsx`) — would say it is fine at the same
- * moment. Two surfaces disagreeing about one account is exactly the complaint
- * this constant answers, so the table now converges on the card's cadence
- * instead of its own.
- *
- * The cost is bounded and paid only while the panel is open: one `fetchCredits`
- * per account per minute, the same read the card already makes when it is open.
+ * The trade-off that made the old 60 s worth arguing for still exists and is now
+ * the USER's call: the table renders each account's `excludedBy`, whose shortest
+ * cooldown is the model-scoped two-minute throttle (`MODEL_BUSY_COOLDOWN_MS`).
+ * At the 5-minute default that mark can lag the upstream by up to five minutes —
+ * acceptable because the card behind it now reports the same staleness instead
+ * of contradicting it, and anyone who wants tighter feedback can pick 1 minute.
  */
-export const COMPOSER_ACCOUNT_REFRESH_INTERVAL_MS = 60_000
+export const COMPOSER_ACCOUNT_REFRESH_INTERVAL_MS = WORKBUDDY_DEFAULT_POLL_INTERVAL_MS
 
 /** Localized copy injected by the browser-plugin registration. */
 export interface ComposerCreditsInjected {
@@ -130,15 +133,14 @@ export interface ComposerCreditsProps extends Partial<ComposerCreditsInjected> {
    */
   settingsScope?: WorkBuddyCardInjected['settingsScope']
   /**
-   * Open this plugin's settings page, or answer `false` when the host offers no
-   * route to it.
+   * Open this plugin's FULL page, or answer `false` when the host offers no route
+   * to it.
    *
-   * A CALLBACK rather than a panel id, for two reasons. The route is a Host
-   * service (`pluginNavigation`, falling back to `layout`) that only the entry
-   * can probe — this module must not import browser-only DSH packages. And the
-   * probe has to happen at PRESS time, not at registration time: the plugin
-   * providing it may apply after this one, so an answer captured in `apply`
-   * would be a dead button for the whole session (see `settings-route.ts`).
+   * A CALLBACK rather than a panel id, because the route is a Host service
+   * (`layout.selectPanel`) that only the entry may touch — this module must not
+   * import browser-only DSH packages. The target is the plugin's own `main`
+   * panel, so the call needs no other bundle's private key, and the entry
+   * registers that panel unconditionally for exactly this button.
    *
    * Absent means "no route known", and the button is not rendered at all: a menu
    * entry that cannot do what it says is worse than one that is not there.
@@ -207,6 +209,23 @@ export function hostCreditsShownOf(usage: WorkBuddyWebUsage | undefined): boolea
   if (usage === undefined || usage.status === 'error') return undefined
   const value = usage.showCreditsInMainUi
   return typeof value === 'boolean' ? value : undefined
+}
+
+/**
+ * Whether this region's usage document allows the "· N 新模型" segment.
+ *
+ * OPT-IN, so this is the mirror image of {@link hostCreditsShownOf}: absent
+ * means NO. "New" means first seen by this machine, not newly listed upstream,
+ * so on a fresh install it would announce the entire roster — a number that is
+ * true by construction and reads as a defect. See `showNewModelsInMainUi` in the
+ * schema for the full argument.
+ *
+ * The `error` variant answers `false` rather than `undefined`: with no document
+ * there is no roster, hence no new models, hence nothing to announce anyway.
+ */
+export function hostNewModelsShownOf(usage: WorkBuddyWebUsage | undefined): boolean {
+  if (usage === undefined || usage.status === 'error') return false
+  return usage.showNewModelsInMainUi === true
 }
 
 /**
@@ -284,8 +303,30 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   if (t === undefined) throw new Error('Composer credits readout requires its translation function')
   const owned = provider === undefined ? undefined : WORKBUDDY_COMPOSER_PROVIDERS[provider]
   const activeRegion = region ?? owned
+  const activeRegionRef = useRef(activeRegion)
+  activeRegionRef.current = activeRegion
 
   const [usage, setUsage] = useState<WorkBuddyWebUsage | undefined>(undefined)
+  /**
+   * The refresh cadence, taken from the SAME document the card polls.
+   *
+   * The panel used to hold its own 60s constant, and that was the whole reason
+   * the two surfaces could contradict each other about one account: the card
+   * re-ranked every minute while a panel opened at a different cadence drew a
+   * frozen verdict. Sharing the Host's value means there is one cadence to
+   * reason about, and changing it in the card changes it here too.
+   *
+   * An absent value (the panel opened before any document landed) falls back to
+   * the same default the Host uses, so the first timer is never armed at 0.
+   */
+  const refreshIntervalMs = (() => {
+    // `in` rather than a plain read: the union's `{ status: 'error' }` variant
+    // carries no data at all, and a failed re-read must not decide the cadence.
+    const raw = usage !== undefined && 'pollIntervalMs' in usage ? usage.pollIntervalMs : undefined
+    return typeof raw === 'number' && WORKBUDDY_POLL_INTERVALS_MS.includes(raw)
+      ? raw
+      : WORKBUDDY_DEFAULT_POLL_INTERVAL_MS
+  })()
   const [accountCredits, setAccountCredits] = useState<WorkBuddyWebAccountCredit[] | undefined>(undefined)
   const [switchingId, setSwitchingId] = useState<string | undefined>(undefined)
   /**
@@ -301,17 +342,16 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const [testError, setTestError] = useState<string | undefined>(undefined)
   const [failed, setFailed] = useState(false)
   /**
-   * The settings button could not reach a page on this host.
+   * The full-page button could not reach the page on this host.
    *
    * Its own flag, not `failed`, because the two render DIFFERENT sentences: this
-   * one says the host offers no route to the settings page, which is not the same
-   * claim as "the credits read failed", and sharing a flag would print one over
-   * the other.
+   * one says the host offers no route to the page, which is not the same claim as
+   * "the credits read failed", and sharing a flag would print one over the other.
    */
   const [settingsFailed, setSettingsFailed] = useState(false)
   const [lastRefresh, setLastRefresh] = useState<number | undefined>(undefined)
   const [open, setOpen] = useState(false)
-  const inFlight = useRef(false)
+  const inFlight = useRef<{ region: WorkBuddyWebRegion, signal: AbortSignal | undefined, task: Promise<void> } | undefined>(undefined)
   /** A batch is running; guards a second press that lands before `setTesting`. */
   const testingRef = useRef(false)
   /** Account-table reads in flight; see `fetchAccountCredits`. */
@@ -374,27 +414,42 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   })
   useDismissOnOutsidePointer(rootRef, open, setOpen, panelRef)
 
-  const fetchUsage = useCallback(async (signal?: AbortSignal): Promise<void> => {
-    if (inFlight.current || activeRegion === undefined) return
-    inFlight.current = true
+  const fetchUsage = useCallback(async (signal?: AbortSignal, force = false): Promise<void> => {
+    if (activeRegion === undefined || signal?.aborted || activeRegionRef.current !== activeRegion) return
+    // A completed read can satisfy another caller in the same region. A read
+    // cancelled by closing/opening the panel cannot: wait for its cleanup, then
+    // start the replacement instead of silently losing the immediate refresh.
+    // Explicit account changes force a new read after the write: an older
+    // in-flight response still describes the account selected before that action.
+    while (inFlight.current !== undefined) {
+      const pending = inFlight.current
+      await pending.task
+      if (signal?.aborted || activeRegionRef.current !== activeRegion) return
+      if (!force && pending.region === activeRegion && pending.signal?.aborted !== true) return
+    }
+    const task = (async (): Promise<void> => {
+      try {
+        const response = await fetch(withWorkBuddyRegion(WORKBUDDY_USAGE_PATH, activeRegion), {
+          headers: { accept: 'application/json' },
+          credentials: 'same-origin',
+          ...signal === undefined ? {} : { signal },
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const value = await response.json() as WorkBuddyWebUsage
+        if (!mounted.current || signal?.aborted === true || activeRegionRef.current !== activeRegion) return
+        setUsage(value)
+        setLastRefresh(Date.now())
+        setFailed(false)
+      } catch {
+        // A failed refresh keeps the previously displayed reading.
+        if (mounted.current && signal?.aborted !== true && activeRegionRef.current === activeRegion) setFailed(true)
+      }
+    })()
+    inFlight.current = { region: activeRegion, signal, task }
     try {
-      const response = await fetch(withWorkBuddyRegion(WORKBUDDY_USAGE_PATH, activeRegion), {
-        headers: { accept: 'application/json' },
-        credentials: 'same-origin',
-        ...signal === undefined ? {} : { signal },
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const value = await response.json() as WorkBuddyWebUsage
-      if (!mounted.current || signal?.aborted === true) return
-      setUsage(value)
-      setLastRefresh(Date.now())
-      setFailed(false)
-    } catch {
-      // Keep the previous value: a stale number is better than a blank row for
-      // a balance that almost certainly did not change.
-      if (mounted.current && signal?.aborted !== true) setFailed(true)
+      await task
     } finally {
-      inFlight.current = false
+      inFlight.current = undefined
     }
   }, [activeRegion])
 
@@ -421,9 +476,9 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * slow tick started earlier must not overwrite the press that superseded it —
    * which would silently re-draw a mark the press had just cleared.
    */
-  const fetchAccountCredits = useCallback(async (signal?: AbortSignal, force?: boolean): Promise<void> => {
-    if (activeRegion === undefined) return
-    if (!force && accountsInFlight.current > 0) return
+  const fetchAccountCredits = useCallback(async (signal?: AbortSignal, force?: boolean): Promise<boolean> => {
+    if (activeRegion === undefined || signal?.aborted || activeRegionRef.current !== activeRegion) return false
+    if (!force && accountsInFlight.current > 0) return false
     const generation = ++accountsReadGeneration.current
     accountsInFlight.current += 1
     try {
@@ -434,10 +489,10 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json() as { accounts?: unknown }
-      if (!mounted.current || signal?.aborted === true) return
+      if (!mounted.current || signal?.aborted === true || activeRegionRef.current !== activeRegion) return false
       // Superseded while in flight: applying now would restore rows a newer read
       // has already replaced.
-      if (generation !== accountsReadGeneration.current) return
+      if (generation !== accountsReadGeneration.current) return false
       if (Array.isArray(data.accounts)) {
         setAccountCredits(data.accounts as WorkBuddyWebAccountCredit[])
         // The footer's clock moves for THIS read too. It answers "when did the
@@ -447,8 +502,10 @@ export function ComposerCredits(props: ComposerCreditsProps) {
         // the same "is this stale?" question the frozen marks raised.
         setLastRefresh(Date.now())
       }
+      return true
     } catch {
-      // Keep the previous rows; see above.
+      // A failed read retains the previous rows; the usage read can still run.
+      return true
     } finally {
       accountsInFlight.current -= 1
     }
@@ -464,7 +521,9 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   // back on, the scope subscription (or a remount) brings us back.
   const hostHidden = hostCreditsShownOf(usage) === false
   useEffect(() => {
-    if (owned === undefined || hostHidden) return undefined
+    // While open, the panel owns the usage cadence so two timers cannot read
+    // the same document every five minutes. Closing restores the readout timer.
+    if (owned === undefined || hostHidden || open) return undefined
     let cancelled = false
     let timer: number | undefined
     const controller = new AbortController()
@@ -477,7 +536,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (timer !== undefined) window.clearInterval(timer)
       controller.abort()
     }
-  }, [owned, hostHidden, fetchUsage])
+  }, [owned, hostHidden, open, fetchUsage])
 
   /**
    * Per-account figures are read on OPEN, then kept fresh while the panel stays
@@ -501,11 +560,24 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     let cancelled = false
     let timer: number | undefined
     const controller = new AbortController()
-    void fetchAccountCredits(controller.signal).finally(() => {
+    // 余额和状态来自两个接口，必须在同一轮轮询中更新，避免正余额仍配旧失败提示。
+    let refreshing = false
+    const refreshPanel = async (force = false): Promise<void> => {
+      if (refreshing || cancelled) return
+      refreshing = true
+      try {
+        const completed = await fetchAccountCredits(controller.signal, force)
+        if (completed && !cancelled) await fetchUsage(controller.signal)
+      } finally {
+        refreshing = false
+      }
+    }
+    // Opening or changing region replaces any cancelled previous table read.
+    void refreshPanel(true).finally(() => {
       if (cancelled) return
       timer = window.setInterval(
-        () => { void fetchAccountCredits(controller.signal) },
-        COMPOSER_ACCOUNT_REFRESH_INTERVAL_MS,
+        () => { void refreshPanel() },
+        refreshIntervalMs,
       )
     })
     return () => {
@@ -513,7 +585,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (timer !== undefined) window.clearInterval(timer)
       controller.abort()
     }
-  }, [open, activeRegion, fetchAccountCredits])
+  }, [open, activeRegion, fetchAccountCredits, fetchUsage, refreshIntervalMs])
 
   // Escape closes the panel, matching the neighbouring popovers.
   useEffect(() => {
@@ -544,7 +616,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     setFailed(false)
     try {
       await writeAccountSlot(settingsScope, activeRegion, accountId)
-      await fetchUsage()
+      await fetchUsage(undefined, true)
       // `true`: the row this user clicked must come back re-read. Skipping this
       // because a tick was in flight would leave the marker (and the balance)
       // describing the account the panel was showing BEFORE the switch.
@@ -637,12 +709,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (mounted.current) setTesting(false)
       // `true`: a press must reach the upstream even if a timer tick is in
       // flight, and it claims the newest generation so its answer lands.
-      await Promise.all([fetchUsage(), fetchAccountCredits(undefined, true)])
+      await Promise.all([fetchUsage(undefined, true), fetchAccountCredits(undefined, true)])
     }
   }, [activeRegion, fetchUsage, fetchAccountCredits, t])
 
   /**
-   * The header's settings control: open this plugin's page, then close.
+   * The header's page control: open this plugin's full page, then close.
    *
    * CLOSING IS PART OF THE JOB. The panel is portaled to `document.body` and
    * floats over the composer; navigating the centre column does not remove it, so
@@ -701,7 +773,14 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   // first saw inside the new-model window, as names. Rendered ONLY when
   // non-empty — a permanently-on "0 新模型" is background noise, and the value
   // is entirely in the rounds where there is something to say.
-  const newModelIds = newModelIdsOf(usage)
+  // GATED AT THE SOURCE, not at each render site: the pill segment, the panel
+  // section and the note all read these three values, so an empty list here
+  // turns the whole feature off in one place and leaves no surface able to
+  // disagree with another. `rosterSeenNote` is gated too — it exists only to
+  // explain the history behind this segment, so it is noise when the segment
+  // itself is off.
+  const newModelsShown = hostNewModelsShownOf(usage)
+  const newModelIds = newModelsShown ? newModelIdsOf(usage) : []
   const newModelNames = newModelIds.map(id => modelNameOf(signedIn?.models ?? [], id))
   // The trigger's hover answer: the first few names, then an ellipsis. Names,
   // not ids, because the count in the pill is a number and this is the one place
@@ -712,7 +791,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   // Present only when the on-disk first-sighting history is in a version this
   // build cannot read, so "no new models" is never the story for a file that was
   // simply not read.
-  const rosterSeenNote = signedIn?.rosterSeenVersionNote
+  const rosterSeenNote = newModelsShown ? signedIn?.rosterSeenVersionNote : undefined
 
   /**
    * The table's rows: every account in this region, with its balance.
@@ -904,6 +983,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                 )}
             </span>
           </div>
+          {settingsFailed
+            ? <p className="dsm-workbuddy-composer-panel-error" role="status">{t('composer.openSettingsFailed')}</p>
+            : null}
+          {testError === undefined
+            ? null
+            : <p className="dsm-workbuddy-composer-panel-error" role="status">{testError}</p>}
           {signedOut
             ? <p className="dsm-workbuddy-composer-panel-empty">{t('composer.signedOut')}</p>
             : rows.length === 0
@@ -951,9 +1036,9 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                       // question (which account this endpoint reports it can
                       // switch FROM), i.e. the button's disabled state.
                       const live = poolRow === undefined ? current : poolRow.current
-                      const availability = poolRow ?? {
-                        excludedBy: row.excludedBy,
-                        probe: undefined,
+                      const availability = {
+                        ...(poolRow ?? { excludedBy: row.excludedBy, probe: undefined }),
+                        checkinSupported: usage?.status === 'signed-in' && usage.pool?.checkinSupported === true,
                       }
                       // Why this account cannot serve right now, in the same
                       // WHAT the row prints, and what it only whispers.
@@ -984,12 +1069,36 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                       // plain-text reading of the line is unchanged.
                       const currentMark = live ? t('composer.current') : undefined
                       const reasonMark = usable ? undefined : availabilityMark(t, availability)
+                      // The credits that are about to lapse (issue #263).
+                      //
+                      // Keyed off `expiringSoon > 0` and NOTHING else. It is
+                      // absent whenever the balance itself is absent — an
+                      // account nobody measured must not claim "nothing is
+                      // lapsing" — and `nearestExpiryMs` alone never triggers
+                      // it, because that figure is the nearest expiry across
+                      // ALL packages: a row with nothing lapsing can still
+                      // carry a date, and printing a warning off it would be
+                      // the removed plain date line all over again (5.20.22).
+                      const lapsing = row.credits === undefined
+                        || row.expiringSoon === undefined
+                        || row.expiringSoon <= 0
+                        ? undefined
+                        : t('row.poolCreditSoon', { count: formatCredits(row.expiringSoon) })
+                      // The instant goes into the title ONLY. On the row it was
+                      // a second line of date on every account — the exact thing
+                      // 5.20.22 took back out of the pool table. The amount is
+                      // what is actionable; the date answers "when", and that
+                      // question is asked by hovering.
+                      const soonest = lapsing === undefined || row.nearestExpiryMs === undefined
+                        ? undefined
+                        : t('composer.creditSoonHint', { time: formatShortClock(row.nearestExpiryMs) })
                       // Whispered: the same facts with the absolute instant, so
                       // hovering still answers "when exactly" and a screen reader
                       // on the row header hears the whole sentence.
                       const spoken = detailLine(
                         live ? t('composer.current') : undefined,
                         usable ? undefined : availabilityLine(t, availability),
+                        soonest,
                       )
                       const whoLabel = spoken === undefined
                         ? row.accountName
@@ -1028,6 +1137,14 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                           </th>
                           <td className="dsm-workbuddy-composer-panel-num">
                             {row.credits === undefined ? '—' : formatCredits(row.credits)}
+                            {/* On its OWN line, under the figure: the column is
+                                right-aligned and tabular, so stacking keeps
+                                every balance flush in one column with its
+                                warning beneath, instead of the figure being
+                                pushed left by a neighbour's text. */}
+                            {lapsing === undefined
+                              ? null
+                              : <span className="dsm-workbuddy-composer-panel-soon">{lapsing}</span>}
                           </td>
                         </tr>
                       )
@@ -1072,9 +1189,6 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           {testError === undefined
             ? null
             : <p className="dsm-workbuddy-composer-panel-error" role="status">{testError}</p>}
-          {settingsFailed
-            ? <p className="dsm-workbuddy-composer-panel-error" role="status">{t('composer.openSettingsFailed')}</p>
-            : null}
         </div>,
         document.body,
       )}

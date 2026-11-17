@@ -274,7 +274,10 @@ describe('the model list no longer folds', () => {
     // The header and the list are both still rendered, and the header still says
     // what the section holds.
     expect(headOf(m).textContent).toContain('row.modelsTitle')
-    expect(headOf(m).textContent).toContain('row.modelsSummary|count=1')
+    // The "已启用 N 个" line under the title was removed on request: it
+    // restated a count the rows themselves show. Asserted as an ABSENCE so a
+    // later refactor cannot quietly put a second line of chrome back.
+    expect(headOf(m).textContent).not.toContain('row.modelsSummary')
     expect(m.container.querySelectorAll('.dsm-workbuddy-model').length).toBeGreaterThan(0)
     // A click on the header must NOT hide anything any more.
     await m.click(headOf(m))
@@ -481,7 +484,11 @@ describe('the free-model quota warning', () => {
     // computed weight keeps this out of jsdom's (absent) cascade, and the CSS
     // rule itself is pinned in `tests/card-credits-switch.spec.tsx`'s sibling
     // source guard below.
-    expect(warn?.className).toContain('dsm-workbuddy-models-summary')
+    // It no longer borrows `.dsm-workbuddy-models-summary`: that class carries the
+    // block margins of a paragraph following a section heading, and this element
+    // now sits INLINE on the pool heading's row. Asserting its own class also
+    // proves the stylesheet rule below is the one that styles it.
+    expect(warn?.className).toContain('dsm-workbuddy-free-quota-warn')
     await m.unmount()
   })
 
@@ -499,7 +506,828 @@ describe('the free-model quota warning', () => {
       join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
       'utf8',
     )
+    // The DECLARATION, not the whole rule: the selector also carries spacing now
+    // that this line reads as the second half of the region hint, and pinning
+    // the full rule text made an unrelated margin change look like a lost weight.
     expect(css, 'the bold rule is missing from the stylesheet')
-      .toContain('.dsm-workbuddy-free-quota-warn{font-weight:600}')
+      .toMatch(/\.dsm-workbuddy-free-quota-warn\{[^}]*font-weight:600/u)
+  })
+})
+
+/**
+ * WHERE the region hint lives.
+ *
+ * The hint explains the pair of provider cells at the top of the card. It used
+ * to be rendered inside the accounts panel — below the section tabs — so it read
+ * as a caption for 「账号 / 模型 / 能力」, the row it does not describe, and it
+ * vanished whenever the user picked any other section.
+ *
+ * These two cases pin the position rather than the wording: the text is chosen
+ * by key (`t` returns the key here), so rewording stays a locale-only change.
+ */
+describe('the region-pair hint', () => {
+  it('sits directly under the region tabs and above the section tabs', async () => {
+    routeFetch([[USAGE_PATH, () => ({ body: usageOf() })], ['*', () => ({ body: {} })]])
+    const m = await mount(WorkBuddyCard, { t, settingsScope: fakeScope({}), view: 'page' })
+    await m.settle()
+
+    const hint = m.container.querySelector('.dsm-workbuddy-tab-hint')
+    expect(hint, 'the region hint is not rendered').not.toBeNull()
+    expect(hint?.textContent).toContain('row.tabHint')
+
+    const html = m.html()
+    const regions = html.indexOf('class="dsm-workbuddy-tabs"')
+    const hintAt = html.indexOf('class="dsm-workbuddy-models-summary dsm-workbuddy-tab-hint"')
+    const sections = html.indexOf('class="dsm-workbuddy-panels"')
+    expect(regions, 'no region tab row').toBeGreaterThan(-1)
+    expect(sections, 'no section tab row').toBeGreaterThan(-1)
+    expect(hintAt, 'the hint is not between the two tab rows').toBeGreaterThan(regions)
+    expect(hintAt, 'the hint is below the section tabs').toBeLessThan(sections)
+    await m.unmount()
+  })
+
+  it('stays visible from every section, not only the accounts one', async () => {
+    // Living inside the accounts panel meant `hidden` took it with that panel.
+    // Outside every panel there is no state in which it is hidden.
+    routeFetch([[USAGE_PATH, () => ({ body: usageOf() })], ['*', () => ({ body: {} })]])
+    const m = await mount(WorkBuddyCard, { t, settingsScope: fakeScope({}), view: 'page' })
+    await m.settle()
+
+    const hint = m.container.querySelector('.dsm-workbuddy-tab-hint')
+    expect(hint, 'the region hint is not rendered').not.toBeNull()
+    // No ancestor of the hint may be a hideable panel.
+    let node: Element | null = hint
+    while (node !== null && node !== m.container) {
+      expect(node.classList.contains('dsm-workbuddy-panel'),
+        'the hint is inside a section panel and will disappear with it').toBe(false)
+      node = node.parentElement
+    }
+    await m.unmount()
+  })
+})
+
+/**
+ * THE POOL TABLE MUST FIT ITS COLUMN, NOT THE WINDOW.
+ *
+ * The card renders in three places with unrelated widths: the composer card, the
+ * full page (capped at 860px) and the Settings panel's content column (~560px on
+ * a 1400px screen). Every breakpoint this file used was a viewport media query,
+ * so inside the Settings panel none of them fired and the five-column table was
+ * laid into a 560px box.
+ *
+ * jsdom does not lay out, so these cases pin the CONTRACT the browser needs —
+ * that the tracks may shrink, and that the collapse is measured against the
+ * table. A layout assertion here would pass no matter what the CSS said.
+ */
+describe('the pool table fits the Settings panel width', () => {
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+
+  it('gives the flexible track a ZERO minimum, so a long name shrinks instead of widening the table', () => {
+    // THIS REPLACES an earlier assertion that demanded bare `fr`. That note was
+    // about the OLD five-track form: measured in headless Chrome at 564px,
+    // swapping `1.6fr` for `minmax(0,1.6fr)` changed the overflowing-cell count
+    // 1 -> 1, so the tracks were not what overflowed and the change bought
+    // nothing. The two-line form is a different grid with a different question.
+    //
+    // In a grid, a bare `1fr` carries an AUTOMATIC MINIMUM of the item's
+    // min-content width. The first track now holds the account name and the
+    // verdict, and a long account name or a long 被限流 sentence would therefore
+    // push the whole row wider than the table instead of ellipsizing. A zero
+    // minimum is what lets the track actually give way — and it is what lets ONE
+    // template serve the ~564px Settings column with no breakpoint at all.
+    const row = /\.dsm-workbuddy-pool-row\{([^}]*)\}/u.exec(css)?.[1] ?? ''
+    expect(row, 'the pool row grid rule is missing').not.toBe('')
+    const tracks = (/grid-template-columns:\s*([^;]+);/u.exec(row)?.[1] ?? '').trim().split(/\s+/u)
+    expect(tracks, 'the grid must declare its tracks').toHaveLength(3)
+    expect(tracks[0], 'the flexible track needs a zero minimum or long text widens the row')
+      .toMatch(/^minmax\(0,/u)
+  })
+
+  it('declares the SAME two lines at every width, so the header can describe them', () => {
+    // THE ROW DOES NOT RE-ARRANGE ITSELF ANY MORE. It used to be five columns on
+    // one line when wide and a different re-grid when narrow, which is why the
+    // narrow form had to hide the header: its labels named tracks that no longer
+    // existed. One template means one set of labels that are true everywhere.
+    const base = /\.dsm-workbuddy-pool-row\{([^}]*)\}/u.exec(css)?.[1] ?? ''
+    const rows = [...(/grid-template-areas:\s*((?:"[^"]*"\s*)+);/u.exec(base)?.[1] ?? '')
+      .matchAll(/"([^"]*)"/gu)].map(m => m[1]!.trim().split(/\s+/u))
+    expect(rows, 'exactly two lines: identity+price, then state+actions').toHaveLength(2)
+    expect(rows[0], 'line one carries the identity and the price')
+      .toEqual(expect.arrayContaining(['account', 'credits']))
+    // Line two carries the verdict, the daily claim and the actions.
+    //
+    // The credits STAY ON LINE ONE. Letting them span both lines was tried to
+    // give the claimable-benefit pill more vertical room, and it cost the
+    // `actions` area: with the price in the last column of both rows there is no
+    // track left for the buttons, so they auto-place into an extra implicit row
+    // and the row becomes three lines — the exact defect this suite exists to
+    // catch (the international variant lost `actions` entirely). The remaining
+    // extra height a benefit adds is honest: the pill needs the space.
+    expect(rows[1], 'line two carries the verdict, the daily claim and the actions')
+      .toEqual(expect.arrayContaining(['probe', 'checkin', 'actions']))
+    expect(rows[0], 'the price closes line one').toContain('credits')
+    expect(rows[1], 'the price does NOT spill into line two, which would cost the actions their area')
+      .not.toContain('credits')
+  })
+
+  it('keeps the container query, because the frame still tightens for a narrow column', () => {
+    // `container-type: inline-size` is what makes @container work at all; without
+    // it the queries below are inert and only media queries are left — and those
+    // measure the WINDOW, not the table, which is what laid a wide table into the
+    // 564px Settings column in the first place.
+    expect(css).toContain('.dsm-workbuddy-pool-table{container-type:inline-size;')
+    // ANCHORED to the row rule as the FIRST rule of that block: the lazy version of
+    // this pattern matched the 620px SETTINGS query (which only stacks the model
+    // picker) because the gap between its `{` and the pool row's rule accepted any
+    // text — so the assertion passed while testing a query that never touches the
+    // row, and stayed green if the row's own breakpoint was deleted.
+    const threshold = /@container \(max-width:(\d+)px\)\{\s*\.dsm-workbuddy-pool-row\{/u.exec(css)
+    expect(threshold, 'no @container breakpoint scoped to the pool row').not.toBeNull()
+    expect(Number(threshold?.[1]), 'the breakpoint must fire for the ~564px Settings column')
+      .toBeGreaterThanOrEqual(564)
+  })
+
+  it('collapses the account cell own inner column at EVERY width', () => {
+    // THE HALF THAT DECIDES ROW HEIGHT (learned from dsh-connect-trae 4.9.0,
+    // which shipped the outer half and measured 138px rows).
+    //
+    // `.dsm-workbuddy-pool-account` is only a flex wrapper. The cells that stack
+    // live one level deeper in `.dsm-workbuddy-pool-account-name`. It used to
+    // stack there deliberately — name / rank+arrows / current pill / membership
+    // line — because each of those owned a whole line of a tall first column.
+    // Now the account cell shares line one with the credits, so stacking turns
+    // four of them into four lines and the row is not two lines at all.
+    //
+    // Asserted on the BASE rule, not inside a container query: this is the shape
+    // at every width now.
+    expect(css, 'the account name block must wrap among itself, not stack')
+      .toMatch(/\.dsm-workbuddy-pool-account-name\{[^}]*flex-direction:row/u)
+    // Margins that only make sense while it stacks would add uneven leading to
+    // the wrapped line.
+    expect(css, 'the current badge keeps a stacking margin')
+      .toMatch(/\.dsm-workbuddy-pool-account-name \.dsm-workbuddy-pool-current-tag\{[^}]*align-self:center/u)
+    // The ellipsis cannot engage on a flex item left at min-width:auto.
+    expect(css, 'a long account name can still push the line instead of clipping')
+      .toMatch(/\.dsm-workbuddy-pool-account-name b\{[^}]*min-width:0/u)
+  })
+
+  it('labels the account column where the account NAME starts, not at the cell edge', () => {
+    // Measured at the plugin page's 1120px: the header cell starts at x=65 and
+    // the name at x=103. The account cell leads with the membership checkbox, so
+    // a header flush to the cell edge floated 38px into the margin and pointed
+    // at nothing. dsh-connect-trae carries the same offset for the same reason.
+    const rule = /(\.dsm-workbuddy-pool-col-account\{[^}]*\})/u.exec(css)?.[1] ?? ''
+    expect(rule, 'the account header cell has no class to indent').not.toBe('')
+    expect(rule, 'the header must be pushed to the name, not left at the checkbox')
+      .toMatch(/padding-inline-start:\s*\d+px/u)
+  })
+
+  it('keeps the section strip visible while the sections scroll', () => {
+    // The pool sits below the fold. Before this, reaching it scrolled the five
+    // tabs off the top, so switching sections meant scrolling the whole page
+    // back up first (dsh-connect-trae 4.9.0 hit the identical thing).
+    //
+    // Sticky, NOT a second scroller: the Settings panel's column already
+    // scrolls, so `height:100%` / `overflow:auto` here would add a second one.
+    const rule = /(^|\n)(\.dsm-workbuddy-panels\{[^}]*\})/u.exec(css)?.[2] ?? ''
+    expect(rule, 'the section strip rule is missing').not.toBe('')
+    expect(rule, 'the strip must stay visible while the sections scroll')
+      .toMatch(/position:sticky/u)
+    expect(rule, 'the strip must not add a second scroll container')
+      .not.toMatch(/overflow:\s*(auto|scroll)/u)
+    // Opaque, or the rows scroll through the gaps between the labels. It
+    // paints the SURFACE variable rather than a hard-coded layer, so the strip
+    // and the content area behind it can never drift apart: the page surface
+    // repaints its fill with layer-3, and a strip stuck on layer-1 would then
+    // read as a lighter second bar sliding over a darker card.
+    expect(rule, 'the strip must paint, or rows show through it')
+      .toMatch(/background:var\(--dsm-workbuddy-surface,/u)
+    // ...and every surface must therefore declare it beside its own fill.
+    const declarers = css.split('\n').filter(line => /\.dsm-workbuddy-usage\{/u.test(line))
+    expect(declarers.length, 'no content-area rules found').toBeGreaterThan(1)
+    for (const decl of declarers) {
+      expect(decl, `this surface paints a fill the strip cannot follow: ${decl.slice(0, 70)}`)
+        .toMatch(/--dsm-workbuddy-surface:/u)
+    }
+  })
+
+  it('keeps containment off every element that holds a fixed-position overlay', () => {
+    // `container-type` makes the element the containing block for position:fixed
+    // descendants, which would anchor the busy veils and the device dialog to a
+    // table instead of the viewport. Only the two content-only elements may
+    // carry it.
+    const roots = Array.from(css.matchAll(/\.([\w-]+)\{container-type:/g)).map(m => m[1])
+    expect(roots.sort()).toEqual(['dsm-workbuddy-pool-settings', 'dsm-workbuddy-pool-table'])
+  })
+})
+
+/**
+ * NO TEXT MAY SIT DIRECTLY ON A WALLPAPER (issue #209).
+ *
+ * With a custom wallpaper the shell's centre column is TRANSLUCENT. Every
+ * surface in this card assumed an opaque column behind it, and only some of them
+ * painted their own fill: the content area and the page header carried none, so
+ * 「账号池」, the hint line and the tab row rendered straight over the picture.
+ *
+ * jsdom paints nothing, so this cannot be a rendering assertion. What IS
+ * checkable is the property that failed: these surfaces must declare an opaque
+ * background drawn from the theme's own layer tokens.
+ */
+describe('surfaces stay readable over a wallpaper (issue #209)', () => {
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+
+  /**
+   * The LAST rule declaring `selector`.
+   *
+   * Last, not first: these selectors are refined further down the sheet, and the
+   * fill lives on the later rule. Reading the first match reported "no
+   * background" for a stylesheet that does paint one — which is how this test
+   * caught its OWN bug rather than the CSS's.
+   */
+  function ruleFor(selector: string): string {
+    let found = ''
+    for (const line of css.split('\n')) {
+      const at = line.indexOf(`${selector}{`)
+      if (at >= 0) found = line.slice(at)
+    }
+    return found
+  }
+
+  it('gives EVERY content area an opaque fill', () => {
+    // `.dsm-workbuddy-usage` is the same class on three surfaces — the card, the
+    // sidebar page and the Settings section — and each has its own later rule.
+    // Checking only ONE of them is not enough: the Settings rule paints a fill,
+    // so a case that accepted any match stayed green while the card's own
+    // surface went back to transparent (verified by mutation). Every rule that
+    // sets this class as its final selector must paint.
+    const own = css.split('\n')
+      .filter(line => /(^|[\s>])\.dsm-workbuddy-usage\{/u.test(line))
+      .filter(line => !/background:transparent/u.test(line))
+    expect(own.length, 'no content-area rule found').toBeGreaterThan(1)
+    for (const rule of own) {
+      expect(rule, `this content area lost its fill: ${rule.slice(0, 80)}`)
+        .toMatch(/background:var\(--dsw-alias-bg-/u)
+    }
+  })
+
+  it('gives the page header an opaque fill', () => {
+    // The title and the one-line description sit ABOVE the content area, so
+    // fixing `.dsm-workbuddy-usage` alone left them over the picture. Both the
+    // Settings section and the sidebar page header must carry it.
+    const rule = ruleFor('.dsm-workbuddy-page .dsm-workbuddy-page-head')
+    expect(rule, 'the page header has no fill').not.toBe('')
+    expect(rule, 'the header must paint an opaque surface')
+      .toMatch(/background:var\(--dsw-alias-bg-/u)
+  })
+
+  it('keeps the settings surface itself free of a translucent base', () => {
+    // The panel column is the shell's; this page must not add a second
+    // translucent layer of its own on top of it.
+    const rule = ruleFor('.dsm-workbuddy-settings .dsm-workbuddy-page-body .dsm-workbuddy-usage')
+    expect(rule, 'the settings content rule is missing').not.toBe('')
+    expect(rule, 'the settings content area must not be rewritten to transparent')
+      .toMatch(/background:var\(--dsw-alias-bg-/u)
+  })
+})
+
+/**
+ * THE MODEL NAME MUST SURVIVE ITS OWN BADGES (the Settings panel, DSH 0.2.2).
+ *
+ * A model row is one line of: name, optional rate, the upstream's promotion
+ * chip, the "new" marker, then three controls, three budget radios and two
+ * buttons. Every chip is `flex:none` — a half-drawn pill reads as a rendering
+ * bug — so the ONLY shrinkable item is the name, and it is also the one thing a
+ * reader needs. Left alone, a long name plus two chips squeezed the name down to
+ * a stub (「GLM-5.」 with nothing after it).
+ *
+ * jsdom does no layout, so this pins the CONTRACT the browser needs rather than
+ * a measured width: the copy line wraps, and the name has a floor.
+ */
+describe('the model name survives its badges', () => {
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+  const ruleFor = (selector: string): string => {
+    let found = ''
+    for (const line of css.split('\n')) {
+      const at = line.indexOf(`${selector}{`)
+      if (at >= 0) found = line.slice(at)
+    }
+    return found
+  }
+
+  it('lets the chips wrap instead of squeezing the name', () => {
+    const copy = ruleFor('.dsm-workbuddy-model-copy')
+    expect(copy, 'the copy rule is missing').not.toBe('')
+    expect(copy, 'without wrapping, every chip holds its width and the name gives way')
+      .toContain('flex-wrap:wrap')
+  })
+
+  it('does NOT let the name claim leftover width', () => {
+    // WAS "gives the name a floor so it cannot collapse to a stub", and the floor
+    // was the bug. `flex:1 1 auto; min-width:9em` made the name box grow to fill
+    // the row's spare space — 117px for "Hy4", whose text is ~30px — so the promo
+    // chip sat at the end of that inflated box and the space between the price
+    // and the chip read as a stray blank block. It appeared ONLY on rows that
+    // carry a chip, which is what pointed at the name box rather than at the chip.
+    //
+    // The concern the old floor was protecting against is real — a long name must
+    // not squeeze the chip out of view — but it is answered by SHRINKING, not by
+    // growing: `flex:0 1 auto` takes the name's own width and still allows it to
+    // give way, and the name already ellipsizes.
+    const name = ruleFor('.dsm-workbuddy-model-copy>.dsm-workbuddy-model-name')
+    expect(name, 'the name has no rule of its own').not.toBe('')
+    expect(name, 'the name must not GROW into the free space').not.toMatch(/flex:1 1 auto/u)
+    expect(name, 'the name must still be allowed to shrink').toMatch(/flex:0 1 auto/u)
+    // And no em-based floor, which is what turned "do not collapse" into
+    // "always at least 117px".
+    expect(name, 'an em floor reintroduces the blank block').not.toMatch(/min-width:\d+em/u)
+  })
+
+  it('lets the models header wrap instead of squeezing the title', () => {
+    // Four long Chinese button labels and a title column do not fit the panel's
+    // ~538px; without wrapping, 「已启用 3 个」 broke mid-phrase while the buttons
+    // stayed at full width.
+    const head = ruleFor('.dsm-workbuddy-models-head')
+    expect(head, 'the models header rule is missing').not.toBe('')
+    expect(head, 'the header must wrap').toContain('flex-wrap:wrap')
+    // And the title column must be allowed to shrink, or wrapping does nothing.
+    const titleCol = ruleFor('.dsm-workbuddy-models-head>div:first-child')
+    expect(titleCol, 'the title column has no min-width:0').toContain('min-width:0')
+  })
+})
+
+/**
+ * The free-quota warning travels with the region hint.
+ *
+ * The two sentences answer one question: "what am I looking at, and what are its
+ * limits". The warning used to sit INSIDE the accounts panel, so the section
+ * tabs and the rule above the pool came between a statement and its caveat — and
+ * it disappeared on the model section, which is exactly where the ×0 tiers the
+ * warning is about are shown.
+ */
+describe('the free-quota warning sits beside the pool heading', () => {
+  /**
+   * WHERE IT LIVES NOW, and why the old position was wrong.
+   *
+   * It used to travel with the region hint (above the section tabs), then for one
+   * release above the model list. Both put it AWAY from the thing it is about: it
+   * corrects exactly one misreading — a ×0 multiplier looks free, so a column of
+   * them looks unlimited — and a caveat three hundred pixels above the numbers,
+   * behind a tab row, is a caveat nobody connects to them.
+   *
+   * Beside the pool heading it is a note ON this tab: every account here serves
+   * the same gateways, so the limit belongs to the panel rather than to one row
+   * or one model. It also uses the gap that was already empty — the heading is
+   * short and the serving-account badge is pushed to the right edge.
+   */
+  it('renders on the pool heading row, next to the title', async () => {
+    routeFetch([[USAGE_PATH, () => ({ body: usageOf() })], ['*', () => ({ body: {} })]])
+    const m = await mount(WorkBuddyCard, { t, settingsScope: fakeScope({}), view: 'page' })
+    await m.settle()
+
+    const head = m.container.querySelector('.dsm-workbuddy-pool-head')
+    expect(head, 'no pool heading row').not.toBeNull()
+    const warn = head?.querySelector('.dsm-workbuddy-free-quota-warn')
+    expect(warn, 'the warning is not on the pool heading row').not.toBeNull()
+    // Beside the TITLE, not somewhere else on the row.
+    expect(warn?.previousElementSibling?.className).toContain('dsm-workbuddy-pool-title')
+    expect(warn?.textContent).toContain('row.tabFreeQuotaWarn')
+    await m.unmount()
+  })
+
+  it('is no longer one of the region-pair paragraphs', async () => {
+    // The old home is asserted as an ABSENCE, so a later refactor cannot quietly
+    // put a second copy back above the tabs while this one stays here.
+    routeFetch([[USAGE_PATH, () => ({ body: usageOf() })], ['*', () => ({ body: {} })]])
+    const m = await mount(WorkBuddyCard, { t, settingsScope: fakeScope({}), view: 'page' })
+    await m.settle()
+
+    // SIBLING, not descendant: the region hint and the pool share one big
+    // container (`dsm-workbuddy-usage`), so a descendant check would fail for the
+    // right reason on the wrong evidence. What the old layout had was the warning
+    // as the very NEXT element after the hint — that is what must not come back.
+    const hint = m.container.querySelector('.dsm-workbuddy-tab-hint')
+    expect(hint, 'no region hint').not.toBeNull()
+    expect(hint?.nextElementSibling?.className ?? '',
+      'the warning is a sibling of the region hint again').not.toContain('dsm-workbuddy-free-quota-warn')
+    await m.unmount()
+  })
+})
+
+
+/**
+ * ONE SPACING SOURCE, NOT THREE (the Settings panel).
+ *
+ * `.dsm-workbuddy-usage` is a flex column with `gap`, so its children are
+ * already separated. Three of them added their own margin or padding on top,
+ * and the gaps stacked: the section tabs landed 32px under the hint (16 gap +
+ * 16 margin), and the pool 28px under the tabs (16 gap + 12 margin + 16 padding
+ * of its own). On a narrow panel that reads as two accidental blank bands.
+ *
+ * Measured in headless Chrome at the panel's width: both gaps are 16px once the
+ * stacking is gone, which is the rhythm the rest of the card uses.
+ */
+describe('the panel adds no spacing on top of the column gap', () => {
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+  const ruleFor = (selector: string): string => {
+    let found = ''
+    for (const line of css.split('\n')) {
+      const at = line.indexOf(`${selector}{`)
+      if (at >= 0) found = line.slice(at)
+    }
+    return found
+  }
+
+  it('keeps the section tab row margin-free', () => {
+    const tabs = ruleFor('.dsm-workbuddy-panels')
+    expect(tabs, 'the tab row rule is missing').not.toBe('')
+    // `margin:0` — NOT `margin-top`, which would still stack on the gap.
+    expect(tabs, 'the tab row must not add a top margin over the column gap')
+      .toContain('margin:0')
+    // The bottom rule is the tabs' underline, not spacing: it must stay.
+    expect(tabs, 'the tabs lost their underline').toContain('border-bottom')
+  })
+
+  it('keeps the panel margin-free', () => {
+    const panel = ruleFor('.dsm-workbuddy-panel')
+    expect(panel, 'the panel rule is missing').not.toBe('')
+    expect(panel, 'the panel must not add a top margin over the column gap').toBe('.dsm-workbuddy-panel{margin:0}')
+  })
+
+  it('keeps the pool free of top padding', () => {
+    const pool = ruleFor('.dsm-workbuddy-pool')
+    expect(pool, 'the pool rule is missing').not.toBe('')
+    expect(pool, 'the pool must not add top padding under the tab row')
+      .toMatch(/padding:0 0 \d+px/u)
+  })
+})
+
+describe('the per-row actions close the second line', () => {
+  /**
+   * WHERE THEY SIT, and why the answer changed twice.
+   *
+   * 1. The pool row's last GRID CELL of a five-track single-line table.
+   * 2. INSIDE `.dsm-workbuddy-pool-account`, pushed right by an auto margin, to
+   *    get them off a line of their own.
+   * 3. NOW the row's own last cell again — but the row is THREE text lines at
+   *    every width (two rows of areas, because the provenance line is the probe
+   *    cell's own second line), so "last cell" means the end of line two: after
+   *    the verdict it responds to, which is the reading order the row is meant to
+   *    have. who it is → what state it is in → what you can do about it.
+   *
+   * The assertions below read the BASE rules. Nothing about this arrangement is
+   * width-dependent any more, which is the point: an earlier version asserted
+   * inside `@container (max-width:700px)`, and that is exactly how the wide and
+   * narrow forms drifted apart without a test noticing.
+   */
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+  const ruleFor = (selector: string): string => {
+    const at = css.indexOf(`${selector}{`)
+    return at < 0 ? '' : css.slice(at, css.indexOf('}', at) + 1)
+  }
+  const areasOf = (body: string): string[][] => {
+    const areas = /grid-template-areas:\s*((?:"[^"]*"\s*)+);/u.exec(body)?.[1] ?? ''
+    return [...areas.matchAll(/"([^"]*)"/gu)].map(m => m[1]!.trim().split(/\s+/u))
+  }
+
+  it('lets the action group WRAP, because a fixed track cannot be widened by its content', () => {
+    // MEASURED IN HEADLESS CHROME, and invisible to every other assertion here.
+    //
+    // The actions track is a fixed 160px on purpose (an auto track is measured
+    // twice — once per grid container — so the header label and the row cells
+    // end up on different edges). But a fixed track does NOT grow to fit its
+    // content: the groups actually rendered here measure
+    //
+    //     ⚙ 测试 删除          134px   zh, resting
+    //     ⚙ Test Remove        156px   en, resting
+    //     ⚙ 测试中… 正在删除…    194px   zh, in flight
+    //     ⚙ Testing… Removing… 208px   en, in flight
+    //
+    // 160px is the widest RESTING group plus margin (at 132px — the value this
+    // briefly shipped with — even the Chinese group wrapped, dropping 删除 onto a
+    // line of its own and growing every row by ~24px at every width). The in-flight
+    // labels still exceed it by up to 48px, so `flex-wrap` is what absorbs them:
+    // the buttons stay whole and the group grows downward inside its own cell
+    // instead of sideways into a neighbour's.
+    const rule = ruleFor('.dsm-workbuddy-pool-row-actions')
+    expect(rule, 'the group must be able to wrap inside its fixed track')
+      .toContain('flex-wrap:wrap')
+    // Right-aligned so a short wrapped line still ends at the row's right edge.
+    expect(rule, 'the wrapped line must stay right-aligned').toContain('justify-content:flex-end')
+    // …and it may not exceed the cell it was given.
+    expect(rule, 'the group must not outgrow its track').toContain('max-width:100%')
+  })
+
+  it('keeps the buttons unshrinkable', () => {
+    // A squeezed button is unclickable, and this is the rule that says so.
+    const rule = ruleFor('.dsm-workbuddy-pool-row-actions')
+    expect(rule, 'the base rule is missing').toContain('flex:none')
+    expect(rule, 'the buttons must not claim a line of their own')
+      .not.toContain('flex:1 1 100%')
+  })
+
+  it('gives the actions a named area on line two', () => {
+    const rule = ruleFor('.dsm-workbuddy-pool-row-actions')
+    expect(rule, 'the actions own a named grid area of their own').toContain('grid-area:actions')
+    expect(rule, 'the buttons sit at the end of their line').toContain('justify-self:end')
+    // And that area really is on the SECOND line — the mutant this kills is a
+    // third row ("probe probe probe" / ". . . actions"), under which every other
+    // assertion here still passes.
+    const rows = areasOf(ruleFor('.dsm-workbuddy-pool-row'))
+    expect(rows, 'exactly two lines: identity+price, then state+actions').toHaveLength(2)
+    // The actions need a cell in the SECOND row of the template. Where the
+    // price spans both lines, the actions share line two with the verdict.
+    expect(rows[1]!.length, 'line two must have room for the actions').toBeGreaterThan(0)
+  })
+
+  it('puts the credits at the right edge, and the check-in with them on line two', () => {
+    // THE CREDITS CLOSE LINE ONE. They are the only number on the row and the
+    // reader scans them in a column, so their right edge has to be the row's
+    // right edge — which is what `justify-self:end` against the LAST track gives:
+    // every row ends at the same x instead of wherever its own digits stopped.
+    const rowRule = ruleFor('.dsm-workbuddy-pool-row')
+    const rows = areasOf(rowRule)
+    expect(rows[0]![rows[0]!.length - 1], 'the credits close line one').toBe('credits')
+    const creditsRule = ruleFor('.dsm-workbuddy-pool-credits')
+    expect(creditsRule, 'the credits cell must be flush right').toContain('justify-self:end')
+    expect(creditsRule, 'the credits cell must live in its area').toContain('grid-area:credits')
+    // ONE LINE, not two: the figure and its expiry warning share line one. Set as
+    // a column they made row one 17px taller than the text it holds, and the
+    // warning's baseline landed between the verdict and the provenance line — the
+    // right side of the row read as detached from the left.
+    expect(creditsRule, 'the figure and its warning sit on one line')
+      .toContain('flex-direction:row')
+    // The check-in is on line two, not line one: line one is already carrying the
+    // name, the rank, the arrows and the price.
+    expect(rows[1], 'the check-in belongs to line two').toContain('checkin')
+    // …and the check-in CELL must claim that area. Without it the span would be
+    // auto-placed beside the verdict and the header's 「签到」 label would name a
+    // column that no cell occupies — the exact drift the named areas exist to
+    // prevent, and nothing else in the suite caught its removal. Read from the
+    // rules whose selector BEGINS with the class: the first occurrence shares a
+    // font rule with the probe cell, which is not where the area is declared.
+    const checkinRules = [...css.matchAll(/\.dsm-workbuddy-pool-checkin\{[^}]*\}/gu)].map(m => m[0])
+    expect(checkinRules.some(r => r.includes('grid-area:checkin')), 'the check-in cell must claim its area')
+      .toBe(true)
+  })
+
+  it('keeps the verdict and its timestamp on ONE flex line', () => {
+    // THE OWNER'S MUST-FIX: 「被限流 · 11/08 15:44 之后可再用 · 约 15 小时后 /
+    // 测试于 11/07 17:36 / 这个放在一行」. They were two sub-rows, so every measured
+    // row was four lines tall and the fourth held nothing but a date. The wrapper
+    // is what makes them one line that wraps as a unit instead of two statements.
+    const line = ruleFor('.dsm-workbuddy-pool-probe-line')
+    expect(line, 'the verdict line wrapper is missing').not.toBe('')
+    expect(line, 'the fragments must share one flex line').toContain('display:flex')
+    expect(line, 'and must wrap together when they cannot fit')
+      .toContain('flex-wrap:wrap')
+    // The timestamp is QUIETER than the verdict: at the verdict's weight the merged
+    // line read as two statements of equal importance, which is the clutter the
+    // owner objected to.
+    const tested = ruleFor('.dsm-workbuddy-pool-tested-at')
+    expect(tested, 'the timestamp must be its own, muted fragment').toContain('font-size:11px')
+    expect(tested, 'a date must not break across lines').toContain('white-space:nowrap')
+    // The probe cell is a COLUMN of exactly two lines: line two of the row, then
+    // the provenance line. As a row, those two would sit side by side.
+    const probe = ruleFor('.dsm-workbuddy-pool-probe')
+    expect(probe, 'the probe cell must own the probe area').toContain('grid-area:probe')
+    expect(probe, 'the verdict and the provenance stack').toContain('flex-direction:column')
+  })
+
+  it('drops the absolute timestamp only where it cannot sit beside the verdict', () => {
+    // MEASURED IN HEADLESS CHROME: the longest verdict is 260px and 「测试于 11/07
+    // 17:36」 another 102, so the pair needs ~380px. At the Settings column's 564px
+    // the probe cell has ~330px in the Chinese table (check-in + the fixed button
+    // track take the rest). Letting the pair wrap there is exactly what turns three
+    // lines into four, so the narrow block drops the fragment the provenance line
+    // already repeats as 「2 小时前」. Asserted on SOURCE because jsdom runs no
+    // container queries — a rendered assertion would pass at every width.
+    const narrow = /@container \(max-width:700px\)\{([^@]*?)\n\}/u.exec(css)?.[1] ?? ''
+    expect(narrow, 'the narrow block is missing').not.toBe('')
+    expect(narrow, 'the redundant timestamp must go at narrow widths')
+      .toContain('.dsm-workbuddy-pool-tested-at{display:none}')
+    // …and NOT in the base rules: the wide table prints it.
+    const base = css.slice(0, css.indexOf('@container (max-width:700px)'))
+    expect(base, 'the timestamp must still print in the wide table')
+      .not.toContain('.dsm-workbuddy-pool-tested-at{display:none}')
+  })
+
+  it('pins the LAST track to a fixed width, because header and rows are separate grids', () => {
+    // THE DEFECT THIS EXISTS FOR, measured in headless Chrome at 820px:
+    //
+    //   header 「签到」 right edge ... 691
+    //   data   「已签到」 right edge ... 615     -> 76px apart
+    //
+    // The two are SEPARATE grid containers, so an `auto` track is measured twice
+    // against different contents — and the one that differs is the ACTIONS track
+    // (an empty span in the header, three buttons in the row). A flexible track
+    // there moves the check-in sitting beside it, so the label stops pointing at
+    // its own value. Fixed px makes the two containers agree; A/B measured 0px
+    // drift afterwards, for all three check-in texts including the 96px
+    // 「不适用（企业版）」.
+    //
+    // This is asserted on SOURCE because jsdom performs no layout: a rendered
+    // assertion here would pass no matter which track width was used.
+    const tracks = (/grid-template-columns:\s*([^;]+);/u.exec(ruleFor('.dsm-workbuddy-pool-row'))?.[1] ?? '')
+      .trim().split(/\s+/u)
+    expect(tracks, 'the grid declares three tracks').toHaveLength(3)
+    // The LAST track is what the header and rows disagree about.
+    expect(tracks[2], 'the actions track must not be auto/fr — that is the 76px drift')
+      .toMatch(/^\d+px$/u)
+    // The check-in track may be flexible (it has to hold a 96px enterprise label)
+    // but needs a ZERO minimum, or it widens the row instead of shrinking.
+    expect(tracks[1], 'the check-in track needs a zero minimum').toMatch(/^minmax\(0,/u)
+  })
+
+  it('keeps the same three cells when the region has no check-in', () => {
+    // THE INTERNATIONAL TABLE. Its template used to name five cells over four
+    // tracks, which the browser discards WHOLESALE — the two-line layout silently
+    // collapsed to a single stacked column (5.20.26). Named areas remove that
+    // class of bug: the check-in is simply absent from the template, so nothing
+    // slides into the wrong slot.
+    const body = /\.dsm-workbuddy-pool-table:not\(\.dsm-workbuddy-pool-table-checkin\) \.dsm-workbuddy-pool-row\{([^}]*)\}/u
+      .exec(css)?.[1] ?? ''
+    expect(body, 'the no-check-in template is missing').not.toBe('')
+    const rows = areasOf(body)
+    expect(rows, 'still exactly two lines').toHaveLength(2)
+    // The count is what makes the areas safe: three tracks declared, three cells
+    // per line, in both variants. A mismatch here is silently discarded CSS.
+    const tracks = (/grid-template-columns:\s*([^;]+);/u.exec(ruleFor('.dsm-workbuddy-pool-row'))?.[1] ?? '')
+      .trim().split(/\s+/u)
+    for (const [index, line] of rows.entries()) {
+      expect(line.length, `line ${index + 1} names a cell per track`).toBe(tracks.length)
+    }
+    // The credits still close line one, and the actions still close line two, so
+    // the two right edges coincide here exactly as they do in the domestic table.
+    expect(rows[0]![rows[0]!.length - 1], 'the credits close line one').toBe('credits')
+    // Line one's credits own the LAST track, and line two's actions own that same
+    // last track — one fixed 160px column, which is why both cells share one right
+    // edge in both variants. (Credits used to run across the check-in track too;
+    // they are a single cell now, and the check-in's absence must not pull them
+    // left.)
+    expect(rows[1]).toContain('actions')
+    expect(rows[1]![rows[1]!.length - 1], 'the actions close line two').toBe('actions')
+    // And the check-in is named NOWHERE — not merely empty, which would still
+    // claim its track.
+    for (const line of rows) expect(line).not.toContain('checkin')
+  })
+})
+
+describe('no blank block between the price and the promo chip', () => {
+  /**
+   * THE REPORT: "不应该有空白" — a ~40px empty gap appeared between `x0.00` and the
+   * promo chip, on SOME rows only.
+   *
+   * The rows that showed it were exactly the rows with a chip, which is the whole
+   * clue: with nothing after the name, an over-wide name box is invisible; add a
+   * chip and the box's leftover width becomes a visible blank. The cause was
+   * `.dsm-workbuddy-model-copy>.dsm-workbuddy-model-name{flex:1 1 auto;
+   * min-width:9em}` — 117px of name box for a ~30px name.
+   */
+  const css = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'),
+    'utf8',
+  )
+  const ruleFor = (selector: string): string => {
+    const at = css.indexOf(`${selector}{`)
+    return at < 0 ? '' : css.slice(at, css.indexOf('}', at) + 1)
+  }
+
+  it('leaves the name at its own width', () => {
+    const name = ruleFor('.dsm-workbuddy-model-copy>.dsm-workbuddy-model-name')
+    // `flex:0 1 auto` = do not grow, may shrink, base on content.
+    expect(name).toMatch(/flex:0 1 auto/u)
+    expect(name, 'a min-width in em re-creates the blank').not.toMatch(/min-width:\d+em/u)
+  })
+
+  it('still lets the name give way instead of pushing the chip out', () => {
+    // The reason the floor existed. Shrinking answers the same worry without
+    // inflating short names, and `min-width:0` is what allows it (a flex item
+    // cannot shrink below its content width otherwise).
+    const name = ruleFor('.dsm-workbuddy-model-copy>.dsm-workbuddy-model-name')
+    expect(name, 'min-width:0 is required for a flex item to shrink').toContain('min-width:0')
+    // The name still ellipsizes rather than overflowing. Looked up by its own
+    // rule — `ruleFor` matches the FIRST occurrence, which is the
+    // `.dsm-workbuddy-model-copy>.dsm-workbuddy-model-name` override above.
+    const full = ruleFor('\n.dsm-workbuddy-model-name')
+    expect(full).toContain('text-overflow:ellipsis')
+    expect(full).toContain('white-space:nowrap')
+  })
+})
+
+describe('the page keeps the width its content was measured at', () => {
+  // The series file is a TEMPLATE LITERAL built from a function, so it is read and
+  // expanded here rather than imported: the assertions below are about the CSS the
+  // bundle actually ends up with.
+  const seriesCss = (): string => {
+    const src = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'series-layout.ts'),
+      'utf8',
+    )
+    const body = /return `([\s\S]*)`\n\}/u.exec(src)?.[1] ?? ''
+    return body
+      .replace(/\$\{p\}/gu, '.dsm-workbuddy')
+      .replace(/\$\{u\}/gu, '.dsm-workbuddy-usage')
+      .replace(/\$\{members\}/gu, '.dsm-workbuddy-pool-members')
+      .replace(/\$\{memberHead\}/gu, '.dsm-workbuddy-pool-members-head')
+      .replace(/\$\{memberTitle\}/gu, '.dsm-workbuddy-pool-members-title')
+      .replace(/\$\{memberActions\}/gu, '.dsm-workbuddy-pool-members-actions')
+      .replace(/\$\{saveBar\}/gu, '.dsm-workbuddy-pool-save-bar')
+      .replace(/\$\{current\}/gu, '.dsm-workbuddy-pool-current-badge')
+  }
+  /**
+   * THE REGRESSION THIS EXISTS FOR: PR #228 moved the page's width into the shared
+   * `series-layout.ts` and brought 860px with it, down from the 1120px this plugin
+   * had always used. Nothing failed — the CSS was valid, the page rendered, every
+   * cell was still in its right place — and the owner saw it at once: 「整体宽度变小
+   * 了，不行，要用原来的宽度」.
+   *
+   * A width is exactly the sort of thing a suite cannot notice by itself, because
+   * 860px is not an error, it is a narrower page. So it is pinned here as a NUMBER,
+   * in the file that actually wins the cascade.
+   */
+  it('sets 1120px in the shared series layout, not the 860px it shipped with', () => {
+    const series = seriesCss()
+    const rule = /\.dsm-workbuddy-page>\*\{([^}]*)\}/u.exec(series)?.[1] ?? ''
+    expect(rule, 'the series layout no longer states a width for page children').not.toBe('')
+    expect(rule, 'the shared file must not re-narrow the page it does not own')
+      .toMatch(/max-width:\s*1120px/)
+    expect(rule, 'and must not bring the 860px value back').not.toMatch(/860px/)
+  })
+
+  it('lets the settings dropdown fill the line once the row stacks', () => {
+    // THE THIRD width regression from the same merge, and the one the screenshot
+    // showed: two `<select>`s stayed 240px stubs inside a 612px column, sitting
+    // alone under their labels with dead space on both sides — 「这个应该 100%宽度啊」.
+    //
+    // The plugin's own @container already said width:100% for the stacked form,
+    // but this file states width:240px at (0,2,1) — two classes plus the descendant
+    // `select` — against the plugin's (0,1,0), so the stub won. And .pool-set was
+    // re-centred at (0,2,0) against the @container's align-items:stretch, so even a
+    // width:100% child would have been centred at its intrinsic width.
+    //
+    // Both are restated in the shared file's own @container, at the same
+    // specificity and later in the cascade, because the file that wins has to say
+    // the narrow direction too.
+    const series = seriesCss()
+    const narrow = /@container \(max-width:620px\)\{([\s\S]*?)\n\}/u.exec(series)?.[1] ?? ''
+    expect(narrow, 'the shared file lost its narrow block').not.toBe('')
+    expect(narrow, 'the stacked row must stretch, not centre').toMatch(/pool-set\{[^}]*align-items:\s*stretch/u)
+    expect(narrow, 'the stacked dropdown must fill the line')
+      .toMatch(/pool-set-ctl select\{[^}]*width:\s*100%/u)
+    // …and the wide direction must keep its fixed width, or a settings row would
+    // stretch a dropdown across 600px.
+    expect(series, 'the wide form keeps a fixed control width').toMatch(/pool-set-ctl select\{[^}]*width:\s*240px/u)
+  })
+
+  it('does not put the full-page padding back on the Settings surface', () => {
+    // THE SECOND HALF of the same regression, and the one the screenshot showed.
+    //
+    // The settings surface carries BOTH classes (`dsm-workbuddy-page
+    // dsm-workbuddy-settings`), and the shared file pads `.page.page` with
+    // 28px / clamp(24px,4vw,48px) / 48px to make the standalone page breathe. That
+    // doubled selector is (0,2,0) while the plugin's own `.dsm-workbuddy-settings`
+    // padding:0 is (0,1,0), so the page padding WON and re-applied itself inside a
+    // Settings column that is already padded and already scrolls.
+    //
+    // Measured in headless Chrome: the content column went 612px -> 540px, i.e. 36px
+    // eaten on each side, and every card plus the account table came out 72px too
+    // narrow. The owner saw that before any test did.
+    const series = seriesCss()
+    const pageRule = /\.dsm-workbuddy-page\.dsm-workbuddy-page([^{]*)\{([^}]*)\}/u.exec(series)
+    expect(pageRule, 'the shared page rule is missing').not.toBeNull()
+    expect(pageRule?.[1], 'the page padding must exclude the settings surface')
+      .toContain(':not(.dsm-workbuddy-settings)')
+    // …and the plugin's own settings rule must still zero the padding, so the two
+    // together leave the column untouched.
+    const own = /\.dsm-workbuddy-settings\{([^}]*)\}/u
+      .exec(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'), 'utf8'))?.[1] ?? ''
+    expect(own, 'the settings surface must not add padding of its own').toMatch(/padding:\s*0/)
+  })
+
+  it('agrees with the page rule in this plugin own stylesheet', () => {
+    // Two declarations, one number. If they ever disagree the series file wins
+    // (it is concatenated after), so the visible width would silently follow
+    // whichever was edited last.
+    const own = /\.dsm-workbuddy-page>\*\{[^}]*max-width:\s*(\d+)px[^}]*\}/u
+      .exec(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'client', 'styles.ts'), 'utf8'))?.[1]
+    const shared = /\.dsm-workbuddy-page>\*\{[^}]*max-width:\s*(\d+)px[^}]*\}/u.exec(seriesCss())?.[1]
+    expect(own, 'the plugin no longer states the page width').toBeDefined()
+    expect(shared, 'the series layout no longer states it').toBeDefined()
+    expect(shared, 'the two must state the SAME width').toBe(own)
   })
 })

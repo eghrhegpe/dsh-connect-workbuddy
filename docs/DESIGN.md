@@ -20,7 +20,10 @@
    这正是本插件明确不承担的责任。
 3. **不依赖别人的优先级。** 槽位只声明自己的优先级常量，取值只要求「不与别人碰撞」，
    不要求知道别人用了几。别人改优先级不该让本插件失效。
-4. **不因别人在场而改变行为。** 不是自己的模型行，一律给宿主的契约下限（纯目录名）。
+4. **不因别人在场而改变行为。** 不是自己的模型行，输出只由**宿主目录数据**决定：目录名，
+   加上该模型自己携带的 `badge`（宿主 0.2.2+ 的 `LlmModelInfo.badge`，见
+   [`MODEL-LABEL-SPEC.md`](MODEL-LABEL-SPEC.md)）。这仍然不违反本节——胶囊是宿主交给
+   每一个占位者的数据，本插件不知道、也无从知道是哪个插件写的，输出不随「装了谁」改变。
 
 **这条边界是有代价的，且代价被接受。** `conversation.input.model.label` 是 `single` 槽位，
 一格只有一个赢家。当本插件赢得该格时，别的插件在**它自己的行**上的装饰不会被合成——
@@ -37,13 +40,47 @@
 2. **「接管时补画官方徽标」——不采纳。** 那要把 `deepseek-official`/`deepseek-account` +
    `deepseek-flash` 的判断和一个蓝色徽标的样式抄进本插件；而该包自述是 **temporary** 发布徽章、
    承诺结构化标签上线后移除，抄进来等于绑死一个会被删的东西，且违反本节第 2 条。
-3. **「让宿主把槽改成 `list` / `chain`」——这是唯一能根治的方向**，但属于上游改动，插件侧
-   无论怎么调，一格仍只有一个赢家。
 
-**因此本节的处置是「说清楚」而不是「改行为」**：把注释里那句不准确的
-「renders nothing at all for a provider that is not ours」改成事实（它渲染**纯目录名**，
-而占位与输出无关，`null` 同样不释放格子），并在注册处写明代价由谁承担。不引入开关、
-不做动态注册——若将来要推翻，先改本节。
+   ⚠️ **别把这和第 4 条的胶囊混为一谈**（2026-11-08 补记）。第 4 条复现的是**目录里的
+   `badge` 数据**：本插件不知道它由谁写、不为任何 provider 写判断、不抄任何样式（色调由
+   宿主的语义 token 决定）。而本条拒绝的是**针对某一个特定插件的特例代码**：写死 provider id
+   和 id 列表、抄它的配色。前者随数据走，插件消失就自动消失；后者随代码走，插件消失了还留着。
+   这个区别就是第 4 条能成立而本条不成立的全部原因。
+3. **「让宿主把槽改成 `keyed`」——这是唯一能根治的方向**，但属于上游改动：在宿主改口之前，
+   `single` 槽一格仍只有一个赢家，插件侧无论怎么调都改不了这一点。
+
+   **为什么不是 `list`（2026-11-08 更正）。** 这里原先写的是 `list` / `chain`。`list` **不成立**：
+   它每次调用把**全部**存活行一起渲染，实现不了「一个 provider 一行」；而且它要求每条注册带
+   `options.id`，同一个 id 同优先级会抛错——把「抢一格」换成「抢一个 id」，问题只是搬了个家。
+   `chain` 更不成立：它按 `select()` 选出唯一赢家，语义与 `single` 相同。正确的是 **`keyed`**：
+   每个 `options.key` 是一格，宿主按 `provider.id` 派发 `{ entryKey }`，没人贡献的 provider
+   落回宿主自己的 fallback。**根治的是槽的基数，不是再排一次优先级。**
+
+   ⚠️ **但「改声明」不足以根治，宿主还必须改调用点。** 实机产物
+   （`ui-model-selection@0.2.2-rc.1`）里渲染该槽只有一个调用点，第三个参数只有
+   `fallback`、没有 `entryKey`。keyed 分支是 `find(e => e.options.key === opts?.entryKey)`，
+   `undefined` 匹配不到任何条目，于是**每一行**都落到 fallback：插件注册成功、回调也跑了、
+   无异常无日志，标签却全部消失。上游的最小改动是**两处**（声明 + 调用点补
+   `entryKey: provider.id`），不是一处。完整说明见
+   [`MODEL-LABEL-SPEC.md`](MODEL-LABEL-SPEC.md) 的「改声明不够」一节。
+
+   **2026-11-08 更新：胶囊通道把这个代价补掉了一大半。** 槽仍然是 `single`、赢家仍然只有一个，
+   但每个插件现在可以把自己的胶囊**作为数据**放进目录（`LlmModelInfo.badge`，0.2.2+），由赢家
+   统一复现。于是「赢家通吃」不再等于「输家全丢」：输家唯一的那枚胶囊还在。
+   代价是**一枚**——完整的装饰（负载、多个标记）仍只在插件自己的行上。详见
+   [`MODEL-LABEL-SPEC.md`](MODEL-LABEL-SPEC.md)。
+
+   **本插件已经按 `keyed` 准备好了（5.21.0）。** 注册不再硬编码「一条、无 key」：运行时读
+   `ctx.slots.spec(key).kind`，宿主声明 `keyed` 就为 `workbuddy` / `workbuddy-global` 各注册
+   一格，其余情况保持历史上的单条（见 `src/client/model-label-seat.ts`）。一个构建同时服务
+   两条宿主线，宿主改口那天不需要重新发版。这仍然**不是插件联动**：只读槽的**声明**，
+   不读账本、不读别家的注册、不依赖任何优先级。
+
+**因此本节的处置是「说清楚」加「走数据通道」，而不是「做插件联动」**：注释里那句不准确的
+「renders nothing at all for a provider that is not ours」已改成事实（它渲染目录名，
+而占位与输出无关，`null` 同样不释放格子）；外来行的胶囊走宿主的 `LlmModelInfo.badge`，
+不读注册表、不渲染别人的组件、不为任何 provider 写特例。不引入开关、不做动态注册
+——若将来要推翻本节，先改本节。
 
 **为什么这条边界与宿主同向（2026-10-24 实测取证）。** 本节一度被怀疑是「自作自受」，
 但宿主一方早就有书面立场：`@deepseek-ai/dsh-client-ui-deepseek-model-label-1017` 的
@@ -120,9 +157,9 @@ README「Known Limitations and Deferred Work」逐字写着——
    - **`!controller.signal.aborted` 这道门保留，删掉它会把诊断改坏（2026-10-28，issue #159 建议未采纳）。** #159 建议删掉阶梯上三处 `&& !controller.signal.aborted`，理由是「中止已由下传的 `signal` 在 `chatStream` 内部保证，外层这道 `&&` 重复且有害」。**前提不成立**：这个 shim 里 `signal` 只有 `res.on('close')` 一个来源（`shim.ts` 里唯一的 `controller.abort()`），即客户端**真的断开了**，不存在 issue 假设的「宿主内部中止」这第二个来源。**「重复」也只对一半**：删掉后 `chatStream` 确实立刻返回，但返回的是 `{status: 0, kind: 'server'}`（被 abort 的 `fetch` 抛 `AbortError`，客户端兜成传输失败），它会**盖掉**真正的 `channel_reject` 诊断——读者从「网关拒了这条请求」变成「上游服务器错误」；`reportFailures` 还会为一个**根本没上线的请求**记一笔账号测量，而「关闭一个面板就让健康账号 idle、全池无候选」正是 `shim-failover.spec.ts` 里 D1b 那条反向测试钉住的旧缺陷。实测对照（真挂断）：保留门 → 断线后**额外调用 0 次**、最终 `channel_reject`、不记测量；删掉门 → **额外 2 次**、最终 `server`、记一笔假测量。#159 真正关心的那一半（请求还活着时的 11128，三级照跑）由 `issue113-channel-gate-evidence.spec.ts` / `issue98-shim.spec.ts` 覆盖，新增的 `issue159-abort-gate.spec.ts` 同时钉住两半，防止后来者以「救援没跑」为名再把门删掉。
    - **11140 有两种语义，区分处是 `displayMsg` 而不是 `msg`（5.8.0）。** 内容政策拒绝是**请求级**的，而「`账号存在异常行为，已被限制使用`」是**账号级**的：前者换号无用、后者换号正好。新增 `account_restricted` 类，判定顺序放在 `policy_reject` **之前**——两者共用同一个业务码，晚一步就会被吞进那个桶
    - **`account_restricted` 值得换号并把账号永久停权；`channel_rejected` 两个都不（5.8.0）。** 这条分界是这一族错误唯一的实际区别：渠道门拒的是**每条账号都会发的同一份请求**，换号只会晚一轮拿到同一个 11128、还多烧一次真实额度；而「账号被上游限制」拒的是**这个账号**，下一个号就能答，所以它进 `failoverReasonText()`，并把成员以 `account-restricted` **停权**。它与 `policy-rejected`（测量照记、仍是候选）的区别在于**没有冷却倒计时**：上游不会因为等待而解禁。**回池路径实测只有手动「测试」一条**：账号 id 是 `uin`/`uid` 的哈希，重登后 id 不变、也没有任何落点会清这条测量，所以「重新授权就回池」不成立；上游解除后测一次拿到可用结果，测量被覆盖，账号才重新成为候选。另外停权只作用于池内候选资格——`applyPoolSelection` 在全池无可用候选时会清掉轮换覆盖，请求回到保存的选择，被停权的账号若正是它仍会计费一次。两处都有反向测试钉住（含一条 shim 级换号测试：此前删掉这一类的换号资格，全套测试仍全绿），防止后来者把它们合并回「反正都是 400」
-   - **这类失败的三条行为都跟着「拒的是请求，不是账号」走**：不换号（闸读的是每条账号都会发的同一份请求，换号只会晚一轮拿到同一个 11128，还烧真实额度）、不把账号踢出池（与 `policy-rejected` 同处理：测量照记，账号仍是候选）、探针与账号表用各自的文案（`channel-rejected`，语气 `warn` 而非 `bad`——账号没问题）。**证据在请求里而不在回复里**，所以这一类额外回显**宿主原始请求**里被扫描消息的开头——**不是**归一化之后那份：旧实现取的是 `prepared`，而插件补的中性头正好在第一条，于是回复永远说「命中的是 `You are a helpful assistant.`」（这句话单独发是 200），issue #98 的十位报告者收到的都是这句。现在用 `openingEvidenceOfBody()` 读**宿主 body**，逐条标 `system：` / `assistant：`，并标「插件已加中性头」/「不在插件已知名单里，网关可能新增了词条」；最多列 4 条并写明还剩几条。**不再说「命中的」**：网关从不告诉插件它匹配了哪一条
+   - **这类失败的三条行为都跟着「拒的是请求，不是账号」走**：不换号（闸读的是每条账号都会发的同一份请求，换号只会晚一轮拿到同一个 11128，还烧真实额度）、不把账号踢出池（与 `policy-rejected` 同处理：测量照记，账号仍是候选）、探针与账号表用各自的文案（`channel-rejected`，语气 `warn` 而非 `bad`——账号没问题）。**证据在请求里而不在回复里**，所以这一类额外回显**宿主原始请求**里被扫描消息的开头——**不是**归一化之后那份：旧实现取的是 `prepared`，而插件补的中性头正好在第一条，于是回复永远说「命中的是 `You are a helpful assistant.`」（这句话单独发是 200），issue #98 的十位报告者收到的都是这句。现在用 `openingEvidenceOfBody()` 读**宿主 body**，逐条标 `system：` / `assistant：`，并标「插件已加中性头」/「不在插件已知名单里，仅指首行」；最多列 4 条并写明还剩几条。**不再说「命中的」**：网关从不告诉插件它匹配了哪一条。**标签里那半句「网关可能新增了词条」在未发布版本里被删掉了（issue #213）**：报告者把它读成「这条开头是原样发出去的」，于是用一整节论证「插件从没给这些 assistant 开头加过中性头」——而 `forceNeutralHead()` 从 4.15.1 起就与名单无关地给**每一条**被扫消息加头，三级阶梯他全跑过、全被拒。同一处另外两句也一并改准：①「网关匹配的是每条消息的开头」→「开头做前缀匹配，正文做精确子串匹配」（#125 实测）；② 判据只是**首行**，不代表整条消息不在名单、更不代表它有问题。强制中性头那一级真跑过时，回复会额外说「每一条被扫描消息都已经加了中性头，仍然被拒，说明卡点不在这些开头本身」——有没有跑过由 `retriedWithForcedHead` 决定，没跑过就不许说（`issue213-channel-evidence.spec.ts` 三条各钉一半）
    - CLI 形态请求头：`X-User-Id` / `X-No-User-Id`、`X-Enterprise-Id` / `X-No-Enterprise-Id`、`X-Domain` / `X-No-Department-Info`、`X-Product: SaaS`
-   - **`X-IDE-*` 与 UUIDv7：只对齐「用量页怎么写这一笔」，不对齐「网关是否放行」（5.8.0，issue #132）。** 网关从 `X-IDE-Name` 填用量页的「使用端」，插件从不发它，于是用户在**自己的**用量记录里看到一行没有客户端的调用；网关还把 `X-Conversation-Message-ID` 回显成 SSE 的 `id` 并写进用量页，而插件的 `randomUUID()` 是带连字符的 v4，与官方客户端的 32 位十六进制 v7 摆在同一页上就像两种客户端。现在 chat 请求补 `X-IDE-Type: CLI` / `X-IDE-Name: WorkBuddy` / `X-IDE-Version`（版本号**从 `PRODUCT_UA` 解析**，不留第二个硬编码数字），三件套改为 `uuidv7()` 的 32 位十六进制并补 `X-Request-ID`（与 Message-ID 同值）；**生图路径不跟着变**——它保持 2026-10-21 在两个入口都答过 200 的带连字符 v4，因为 #132 只测了 chat，而生图的 id **格式**从来不是那道闸问的事（把 `'image'` 改成 `'chat'` 会让 `tests/upstream.spec.ts` 的生图守卫变红，这条经变异验证）。**`User-Agent` 在两种取值下都一字未动**：聊天绑在 CLI 通道上，那是账单与限流认的通道。三件套在任何形状下都是**每请求现生成、互不相同**——复用会伪造一个插件并不拥有的会话身份，这条理由与格式无关。`X-IDE-Type` 保持 `CLI` 而不是 `WorkBuddy`：本次需要的只是「使用端有名字」，冒充桌面端比这个需要更大。**证据等级决定了默认值**：这两项是报告者在其**插件 5.3.1 构建**上的实测（HTTP 200、模型不减、使用端与 ID 形状变对；注意这个 `5.3.1` 指的是本插件的版本，不是 WorkBuddy 客户端的 `5.8.3`），本插件的测试套件里没有复现这条链路，所以按 `docs/WINDOWS.md` §2 的档位含义（该节 2026-10-24 已把「C 档结论只能做成默认关闭的开关」写成条文，此前只是隐含用法），C 档证据既不写成「已验证」，也不作为**默认字节**上线——`usageIdentity` 默认 `false`。这跟「怀疑它有用」无关：`11128` 的三道门读的是消息开头、会话 id 有没有、首条是不是 system，**头改不动其中任何一条**；正因为它只是显示对齐、修不了任何东西，让全量账号先为一次没人复测的形状变化担风险就更没有依据
+   - **`X-IDE-*` 与 UUIDv7：只对齐「用量页怎么写这一笔」，不对齐「网关是否放行」（5.8.0，issue #132）。** 网关从 `X-IDE-Name` 填用量页的「使用端」，插件从不发它，于是用户在**自己的**用量记录里看到一行没有客户端的调用；网关还把 `X-Conversation-Message-ID` 回显成 SSE 的 `id` 并写进用量页，而插件的 `randomUUID()` 是带连字符的 v4，与官方客户端的 32 位十六进制 v7 摆在同一页上就像两种客户端。现在 chat 请求补 `X-IDE-Type: CLI` / `X-IDE-Name: WorkBuddy` / `X-IDE-Version`（版本号**从 `PRODUCT_UA` 解析**，不留第二个硬编码数字），三件套改为 `uuidv7()` 的 32 位十六进制并补 `X-Request-ID`（与 Message-ID 同值）；**生图路径不跟着变**——它保持 2026-10-21 在两个入口都答过 200 的带连字符 v4，因为 #132 只测了 chat，而生图的 id **格式**从来不是那道闸问的事（把 `'image'` 改成 `'chat'` 会让 `tests/upstream.spec.ts` 的生图守卫变红，这条经变异验证）。**`User-Agent` 在两种取值下都一字未动**：聊天绑在 CLI 通道上，那是账单与限流认的通道。三件套在默认形状下都是**每请求现生成、互不相同**——默认复用会伪造一个插件并不拥有的会话身份，这条理由与格式无关。（A/B 补充：`stableConversationId` 配置项默认 `false`，默认每请求现生成三件套；opt-in 稳定模式只固定 `X-Conversation-ID`（由请求前缀派生的亲和键实验，不是宿主 `sessionId`），其余三件套仍每请求现生成。语义与已知限制见 `docs/STABLE-KEY-SEMANTICS.md`（路线 A）。这是默认关闭的开关，默认 `false` 不因任何实验成功自动改变，推广默认值属于单独决策；当前内部机制（缓存键分区 / 路由亲和）未区分，不做机制断言。）`X-IDE-Type` 保持 `CLI` 而不是 `WorkBuddy`：本次需要的只是「使用端有名字」，冒充桌面端比这个需要更大。**证据等级决定了默认值**：这两项是报告者在其**插件 5.3.1 构建**上的实测（HTTP 200、模型不减、使用端与 ID 形状变对；注意这个 `5.3.1` 指的是本插件的版本，不是 WorkBuddy 客户端的 `5.8.3`），本插件的测试套件里没有复现这条链路，所以按 `docs/WINDOWS.md` §2 的档位含义（该节 2026-10-24 已把「C 档结论只能做成默认关闭的开关」写成条文，此前只是隐含用法），C 档证据既不写成「已验证」，也不作为**默认字节**上线——`usageIdentity` 默认 `false`。这跟「怀疑它有用」无关：`11128` 的三道门读的是消息开头、会话 id 有没有、首条是不是 system，**头改不动其中任何一条**；正因为它只是显示对齐、修不了任何东西，让全量账号先为一次没人复测的形状变化担风险就更没有依据
    - **出站身份统一到 `WorkBuddy`，并配一个逐字节回退档（2026-10-31，P1）。** 5.16.0 里同一个 token 在同一分钟会发出两种客户端：chat 带 `X-Product: SaaS` + `X-IDE-Type: CLI` + `X-IDE-Name: WorkBuddy`（三个互不相同的自称，且后两个还被 `usageIdentity` 挡着），billing 连 `User-Agent` / `Origin` / `Referer` 都没有，是一个裸 HTTP 客户端——而 billing 恰好是签到、领补偿这类**写操作**所在的域。A（`workbuddy2openapi`）与 B（`workbuddy2api-panel-main`）都不这么做：两家都让 `X-IDE-Name` / `X-IDE-Type` / `X-Product` **同值**、都发 `X-Agent-Purpose: conversation`，B 还给 billing 补齐了 UA / `Origin` / `X-CodeBuddy-Request` / `Accept-Language`。现在 `wireProfile` 的 `balanced`（默认，2026-10-31 的对照实验已证实有效）统一发 `WorkBuddy` 三头 + `X-Agent-Purpose` + `X-CodeBuddy-Request` + `Accept-Language`（按区 `zh-CN` / `en-US`）+ `X-Root-Request-ID`（与 `X-Conversation-Request-ID` **同值**，是同一个事实的第二个名字）+ 按账号派生的 `X-Machine-ID` / `X-Session-ID`（盐在 `$DSH_HOME/.workbuddy-device.json`，本机随机、绝不重键）；billing 补齐 `User-Agent: WorkBuddy/<ver>` / `Origin` / `Referer` / `X-Requested-With`。`conservative` **逐字节还原 5.16.0**（连 `X-Product: SaaS` 都还原——只删新头会造出第三个从未上线过的形状，排查时最误导人）。`usageIdentity` 因此只剩「id 格式」这一半职责。**刻意没有动的四处**：chat 的 `User-Agent` 仍是 `CLI/2.63.2 CodeBuddy/2.63.2`（会话三连绑在这个通道上，是账单与限流认的通道）；`/v3/config` 仍按 `PRODUCT_UA` 选文档（两条通道答不同文档，换 UA 就换答案）；生图仍不带 `Origin` / `Referer`（2026-10-21 在两个入口都答 200 的形态，统一改的是身份、不是把当时特意排除的变量加回来）；`X-Auth-Refresh-Source` 仍是 `workbuddy`（A/B 都写 `plugin`，但 refresh 是整条链路里最不能出错的一跳，改它必须单独实测）。**统一的边界是"这条请求在替用户做事"**：chat / image / billing 是客户端行为，统一；`/v3/config`、`/v2/chat/busy` 是元数据读，refresh 是维护跳，三者**字节保持 5.16.0**（refresh 因此连 `X-CodeBuddy-Request` / `Accept-Language` 都不加——B 会加，但那是 B 一直在跑的形状，本插件没在 refresh 上验过任何新头）。`codebuddy ask` 那条 CLI 路线不在这套头里：它 spawn 的是真 CodeBuddy CLI 进程（`CODEBUDDY_AUTH_TOKEN` 走环境变量），HTTP 头由 CLI 自己发，本插件一个字都构造不到，也就不存在"被统一"的问题。**设备头与 `X-Device-Token` 本该是互斥两档、不是叠加项**：真 token 内含设备信息，再配一对伪造 id 等于自证不一致（`docs/DEVICE-IDENTITY-AUDIT.md` §5.3）。P2 先只做**文件源**（`deviceToken.file`，5 分钟重读、4 KB 上限、裸值与 A 的 `{token,ts}` 信封都吃），两者暂时共存——互斥规则（`real` 档自动关掉派生对）明确留给 P3 按实测决定，代码里不做静默取舍，`doctor` 会把实际发出的三个头一起报出来。**P3（2026-10-31）把互斥落到档位上**：真实值档只发 `X-Device-Token`，派生对**整条路径不存在**（不是"少发几个"，`deviceHeaders` 在 `deviceTier === 'real'` 时直接返回），因此没有任何配置能配出"真 token + 伪造 id"的组合；虚拟值档保持原样（P2 的文件源仍与派生对共存——那是虚拟档的可选额外头，不是另一档）。真实值档取不到 token 时**一个设备头都不发**，不退回派生对：拿虚拟值顶上会让界面写着「真实值」、线上跑着虚拟值，而这正是分档要消灭的那种不一致。真实设备参数由**本机已安装的 WorkBuddy 桌面端**自带的 Turing Shield SDK 取（插件不再随包分发二进制；目录按桌面端安装形状自动发现，或被 `WORKBUDDY_TURING_SDK_DIR` 显式指定；**子进程**调用：原生插件的加载失败与不可取消的死等只该是"这一条命令失败"，不该是插件进程失败），token 10 分钟重取、失败时 24 小时内旧值可用并标 `stale`、**不落盘**；**取数由后台预热驱动**（`startAutoRefresh()`：启动即取一次，此后在 TTL 到期前 15 秒自动换新，失败 60 秒后重试，本机没有 SDK 则 5 分钟复查一次）——此前只在请求路径上取，空闲进程的「SDK」分区因此永远停在"已加载、没取过"，与"SDK 坏了"长得一样；完整值只在用户点「显示 / 复制」时经 `POST ?action=reveal` 给一次，其余任何输出都只有掩码与长度。同一台机器上的所有账号共用这一个真实设备，因此真实值档下每行的齿轮关闭并在点击时说明原因——一台真机不可能有两个 id
    - **`keepPromptLast`（默认 `false`）：搬顺序，外加只剥被记录那一条的前导标记（5.8.0，issue #132）。** 用量页的「请求」列取自 body 里**最后一条** `user` 消息，而宿主把时间采样、`Current runtime context.`、`<system-reminder>` 追加在用户真实 prompt **之后**，那一列于是常年记的是注入块。开启后把真实 prompt **之后**那些匹配注入前缀的 `user` 消息整段提到真实 prompt **之前**：消息数、角色、正文都不变，只有顺序变。**唯一的正文改动**是剥掉真实 prompt 自己的前导 `<acp …>mNNNNN</acp>`：不剥，那一列仍然以标记开头，等于只修了一半；而**更早的消息保留各自的标记**，因为模型会用 `mNNNNN` 引用历史，正在回答的这条的编号是唯一不可能被引用的。三个约束决定了它默认关：**①** 顺序与前导字符都是上游会数到的东西，升级后静默改它们不该由插件替用户决定；**②** 只认实测过的注入前缀（外加可选的 `<acp …>mNNNNN</acp>` 壳），匹配不上的消息一律不动——「取最后一条非空 user」这种写法会把别人的真实追问当成注入块搬走，所以有专门的**反向测试**钉住「普通对话逐字节不变」；**③** 搬移发生在 `ensureSystemHead()` **之后**，注入块永远不可能占据会话开头，那是网关明令要求的位置
    - 刷新走独立的 `X-Refresh-Token` 头；**chat 请求绝不携带 refresh token**（原版注释标为安全红线）
@@ -217,7 +254,8 @@ Config:
 > | `minimax-m3` | `multimodal` | A | <https://platform.minimax.io/docs/guides/text-generation.md> |
 > | `kimi-k2.6` / `kimi-k2.7` | `multimodal` | A | <https://platform.moonshot.cn/docs/overview> |
 > | `kimi-k3-1` | `multimodal` | A | <https://github.com/MoonshotAI/Kimi-K3> |
-> | `hy3` / `hy4-preview` | `text` | A | <https://huggingface.co/tencent/Hy3>、`.../Hy4-preview`（模型卡 `pipeline_tag: text-generation`） |
+> | `hy3` | `text` | A | <https://huggingface.co/tencent/Hy3>（模型卡 `pipeline_tag: text-generation`） |
+> | `hy4free` / `hy4std` | `multimodal` | A | Hy4 正式版 2026-11-04 发布，首次为 Hy4 系列引入视觉理解；本机实测（2026-11-13，CN 网关）两个 id 都能正确读出 512×512 纯色图的颜色。目录亦写明 `Agentic and Multimodal Expertise` |
 > | `space-bunny` | `multimodal` | **B** | 目录 `descriptionZh`：「推理速度极快，编码能力强劲，并支持**原生多模态输入**的匿名大模型」 |
 > | `minimax-m3.1-flash` | `multimodal` | **B** | 目录 `descriptionZh`：「**原生多模态**，擅长 office、agentic、编程任务…」 |
 >
@@ -231,7 +269,7 @@ Config:
 >
 > **本机实测影响面**（2026-10-30 用本机 CN 的 `cli` 名册 21 个重算，此前那节的 16 个是 2026-09-29 的名册）：
 >
-> - CN 21 个里 **7 个**会预勾选（A 档 5 个：`glm-5.3-flash`、`glm-5v-turbo`、`deepseek-v4.1-flash`、`kimi-k3-1`、`minimax-m3`；B 档 2 个：`space-bunny`、`minimax-m3.1-flash`）。被排除的纯文本有 `glm-5.3`、`glm-5.2`、`glm-5.1`、`hy3`、`hy4-preview`、`deepseek-v4-pro`（上游对它们全报 true）。
+> - CN 21 个里 **9 个**会预勾选（A 档 7 个：`glm-5.3-flash`、`glm-5v-turbo`、`deepseek-v4.1-flash`、`kimi-k3-1`、`minimax-m3`、`hy4free`、`hy4std`；B 档 2 个：`space-bunny`、`minimax-m3.1-flash`）。被排除的纯文本有 `glm-5.3`、`glm-5.2`、`glm-5.1`、`hy3`、`deepseek-v4-pro`（上游对它们全报 true）。
 > - 其余 8 个（`hy3-x`、`step-5-preview`、`kimi-k3.1-pro`、`kimi-k2.8-preview`、`mimo-v2.6-pro`、别名 `fast-model`/`balanced-model`/`deep-model`）无来源，一律 `unknown`、默认不勾。这是「不猜」的代价，也是它的意义。
 > - 国际区的结论仍是 2026-09-29 那次（23 个里只有 3 个有厂商来源），本轮**未重测**国际名册；`default-model` 已不在名册里：它是国际区的 `auto` 路由，见下条。
 >
@@ -263,14 +301,16 @@ Config:
 1. **首条消息必须是 system。** 国际网关对 `[{role:'user',content:'hi'}]` 一律回 HTTP 400 / 业务码 `11128`（`first message is not system prompt`，附 `displayMsg`「请求被安全策略拦截」）。若照国内版只发一条 user 消息去探测，**整个国际版会被误报为全部不可用**。加上 system 消息后立即 200。故 `probeRequestBody` 恒带一条 system 消息。
 2. **上游不提供限流元数据。** 200 响应头只有 `x-request-id` / `traceid` / `eo-log-uuid` / `server: APISIX/3.9.1` 一类，**无 `Retry-After`、无 `X-RateLimit-*`**；对 `minimax-m3` **连续快速打 12 次全部 200**，未触发限流。429 是否附带 `Retry-After` 未能实测到（未触发），因此解析器按 RFC 9110 同时接受**秒数**与 **HTTP-date** 两形态，并拒绝 0 / 负数 / 已过期的值——「立即重试」不是冷却时间，把它当冷却显示比不显示更糟。
 
-**因此「多久之后可以再次使用」的取值只有两个真实来源**，由 `cooldownOf` 强制：
+**冷却时间与积分到账证据必须区分**。`cooldownOf` 保留上游时间信息，使用方按结果类型解释：
 
 | 来源 | 适用 | 说明 |
 |---|---|---|
 | `Retry-After` 响应头 | 任何失败 | 上游为该次请求明确给出的时间，优先 |
-| 月周期包 `refreshAtMs`（CapacityType 4） | **仅** `out-of-credit` | 该服务唯一主动声明的时间点 |
+| 月周期包 `refreshAtMs`（CapacityType 4） | **仅** `out-of-credit` 的上游记录 | 不是最早恢复时间，不用于回池判定或界面倒计时；签到与充值可能提前到账 |
 
 **限流绝不借用月周期刷新时间**：那会让用户为几秒的限流去等几周。上游两者都没给时，卡片显示「上游未给出何时恢复」——**不编造倒计时**。这是本功能最核心的一条约束：一个看起来像上游答案、实际是本地猜测的倒计时，会让人去等一个毫无意义的时刻。
+
+**积分耗尽的恢复**：`exclusionOf` 是排名、面板和错误说明的统一判定。余额为零不等于免费模型不可用，因此 `rankPool` 不按余额旁路排除。已记录的 `out-of-credit` 不随时间自动解除；`reconcilePoolCredits` 在锁内重读，仅以后发查询取得的有限正余额清除旧失败，保留查询期间的新失败及其他失败类型。手动/自动签到与卡片查询会核对余额；请求入口还会对耗尽成员执行独立核对，同一区域至多每分钟一次，并发请求共享查询，因而不依赖卡片是否打开。已有可用成员时，查询在后台执行；全池无可用成员时，请求等待共享查询，客户端断开会解除该请求的等待。恢复读数同步更新已有选号余额缓存，不延长其他读数的有效期，也不覆盖查询开始后完成的整池余额读取。零值、无效读数及查询失败保持排除。恢复后删除最近失败记录，界面显示「未测试」，不保留此前测试历史，也不伪造成功。手动测试可以写入成功结论，普通聊天成功不写 probe。账号行按有效签到状态提示恢复条件；缺少账号签到证据的模型测试行显示等待积分补充，均不显示月度等待倒计时。
 
 **架构**：探测在 Host 侧发起（`src/probe.ts` 构造与解读 → `WorkBuddyUpstreamClient.probeChat` 传输 → `/plugins/dsh-connect-workbuddy/probe` 路由）。浏览器只发模型 id、只收回结论，**凭据绝不跨到页面**。
 

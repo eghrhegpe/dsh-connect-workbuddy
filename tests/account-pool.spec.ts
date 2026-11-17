@@ -57,6 +57,17 @@ function model(
 }
 
 describe('pickFreeModel', () => {
+  it('keeps zero-credit untested and successful free-model accounts eligible under the shared verdict', () => {
+    for (const probe of [undefined, { outcome: 'ok' as const, atMs: NOW }]) {
+      const input = member('free-account', { credits: 0, ...probe === undefined ? {} : { probe } })
+      const ranked = rankPool([input], NOW)[0]
+      expect(ranked?.excludedBy).toBeUndefined()
+      expect(ranked?.excludedBy).toBe(exclusionOf(probe, NOW))
+    }
+    const failed = member('depleted-account', { credits: 0, probe: { outcome: 'out-of-credit', atMs: NOW } })
+    expect(rankPool([failed], NOW)[0]?.excludedBy).toBe(exclusionOf(failed.probe, NOW))
+  })
+
   it('picks a multiplier of exactly zero', () => {
     const picked = pickFreeModel([model('paid', 100_000, 0.79), model('free', 200_000, 0)])
     expect(picked?.id).toBe('free')
@@ -186,9 +197,10 @@ describe('exclusionOf', () => {
     expect(exclusionOf(probe, NOW)).toBe('out-of-credit')
   })
 
-  it('returns an out-of-credit account once the quota refreshes', () => {
+  it('keeps an out-of-credit account excluded until a balance read confirms replenishment', () => {
     const probe = { outcome: 'out-of-credit' as const, atMs: NOW, retryAtMs: NOW + 3_600_000 }
-    expect(exclusionOf(probe, NOW + 3_600_001)).toBeUndefined()
+    expect(exclusionOf(probe, NOW + 3_600_001)).toBe('out-of-credit')
+    expect(exclusionOf({ outcome: 'out-of-credit', atMs: NOW }, NOW + 86_400_000)).toBe('out-of-credit')
   })
 
   it('excludes a rejected credential regardless of any cooldown', () => {
@@ -376,6 +388,56 @@ describe('rankPool', () => {
     ], NOW)
     expect(ranked).toHaveLength(1)
     expect(ranked[0]?.excludedBy).toBe('credential-rejected')
+  })
+
+  it('orders two excluded accounts by whichever recovers soonest (issue #240)', () => {
+    // The reporter's rule 2 asks the pool to prefer "the account whose cooldown
+    // ends soonest". Among CANDIDATES that is meaningless (a candidate has no
+    // cooldown), so the honest reading is the display order of the excluded
+    // ones: the account about to come back is listed first instead of being
+    // buried by its balance.
+    //
+    // This changes the TABLE only. `pickAccount` skips every excluded row, so
+    // proving the billing behaviour is unchanged matters as much as the order —
+    // both are asserted here.
+    const ranked = rankPool([
+      member('rich-but-slow', {
+        credits: 9_000,
+        probe: { outcome: 'rate-limited', atMs: NOW, retryAtMs: NOW + 3_600_000 },
+      }),
+      member('poor-but-soon', {
+        credits: 1,
+        probe: { outcome: 'rate-limited', atMs: NOW, retryAtMs: NOW + 60_000 },
+      }),
+      member('usable', { credits: 0, probe: { outcome: 'ok', atMs: NOW } }),
+    ], NOW)
+    expect(ranked.map(row => row.account.id)).toEqual(['usable', 'poor-but-soon', 'rich-but-slow'])
+    // Billing untouched: `pickAccount` skips every excluded row whatever its
+    // position, so the only candidate wins rather than the newly-first excluded
+    // one. Asserted on the SAME array the ranking just produced, so this proves
+    // the reorder cannot leak into who serves.
+    expect(pickAccount([
+      member('rich-but-slow', {
+        credits: 9_000,
+        probe: { outcome: 'rate-limited', atMs: NOW, retryAtMs: NOW + 3_600_000 },
+      }),
+      member('poor-but-soon', {
+        credits: 1,
+        probe: { outcome: 'rate-limited', atMs: NOW, retryAtMs: NOW + 60_000 },
+      }),
+      member('usable', { credits: 0, probe: { outcome: 'ok', atMs: NOW } }),
+    ], NOW)?.id).toBe('usable')
+  })
+
+  it('sorts an unrepairable exclusion after every account that just has to wait', () => {
+    // A rejected token cannot be fixed by waiting, so it must never outrank a
+    // rate-limited account that comes back in a minute. This is the clause that
+    // would flip if `recoversAtOf` invented a finite time for it.
+    const ranked = rankPool([
+      member('rejected', { credits: 9_000, probe: { outcome: 'credential-rejected', atMs: NOW } }),
+      member('waiting', { credits: 1, probe: { outcome: 'rate-limited', atMs: NOW, retryAtMs: NOW + 60_000 } }),
+    ], NOW)
+    expect(ranked.map(row => row.account.id)).toEqual(['waiting', 'rejected'])
   })
 
   it('is order-independent, breaking a full tie by account id', () => {

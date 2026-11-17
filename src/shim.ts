@@ -22,7 +22,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import type { WorkBuddyCredential, WorkBuddyCredentialStore } from './auth.ts'
-import { workbuddyAccountId } from './auth.ts'
+import { preferredAccountName, workbuddyAccountId } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
 import type { WorkBuddyRefusalReport } from './off-thinking.ts'
 import { usageOfChunk } from './body-report.ts'
@@ -38,12 +38,17 @@ import {
   channelGateMemberOf,
   isConversationIdGateBody,
   isContextTooLongBody,
+  isBodyOversizeRefusal,
+  BODY_OVERSIZE_MARKER,
+  isToolSchemaRejectBody,
+  toolSchemaRejectAdvice,
   CONTEXT_OVERFLOW_MARKER,
   isFirstMessageGateBody,
   openingEvidenceOfBody,
   perturbChannelFingerprints,
   requestEvidenceOf,
   rewriteSessionTitleModel,
+  conversationIdFromSessionId,
   WorkBuddyUpstreamClient,
   type UpstreamErrorKind,
   type WorkBuddyChatResult,
@@ -133,6 +138,13 @@ export interface WorkBuddyShimOptions {
    */
   keepPromptLast?: boolean
   /**
+   * Route B (opt-in): the shim reads the pi-ai session-affinity header on the
+   * loopback request and maps it to a domain-separated `X-Conversation-ID`
+   * upstream. The real session id is never forwarded. OFF by default.
+   * See `docs/ROUTE-B-SESSION-ID.md`.
+   */
+  sessionConversationId?: () => boolean
+  /**
    * Extra literal prefixes (issue #133) treated like the harness's injected
    * markers under `keepPromptLast`, for context blocks a companion plugin
    * injects that the built-in list does not know about. Only read when
@@ -192,9 +204,10 @@ export interface WorkBuddyShimOptions {
    * token REFRESH in one place (`store.resolve()`) instead of duplicating it on
    * a path that would silently send expired tokens.
    *
-   * Absent means the store's own selection always serves.
+   * The optional signal releases a request waiting for pool recovery on client
+   * disconnect. Absent means the store's own selection always serves.
    */
-  prepareAccount?: () => Promise<void>
+  prepareAccount?: (signal?: AbortSignal) => Promise<void>
   /**
    * Called for every attempt that failed upstream, before the next one is tried.
    *
@@ -1030,17 +1043,26 @@ function callsFrame(
 }
 
 /**
- * How to name a pool account in a sentence the USER reads.
+ * How to name a pool account in a sentence the USER reads (issue #234).
  *
- * Prefers the phone number (`uin`) because that is what the pool table shows and
- * what a person recognises; the nickname and the opaque account id are fallbacks
- * so this can never render an empty name. Deliberately NOT the hashed account id
- * on its own: a 24-character hex digest identifies an account to the plugin, but
- * to the person reading the answer it identifies nothing.
+ * The NAME comes first, in the very order the card and the pool table use —
+ * `preferredAccountName` (display name, then the enterprise-side name, then the
+ * login alias). The notice used to lead with `uin`, which is the phone number:
+ * a reporter read 「330135985725」 and could not tell whether that was an
+ * account at all, let alone which one. Every other surface names an account by
+ * its name, so this one must too.
+ *
+ * The identifier survives only as a LAST resort, for the account the desktop
+ * app published no name for — an unnamed account still has to be pointed at,
+ * and a number the user can match against a row beats a sentence that names
+ * nobody. Deliberately NOT the hashed account id while a `uin` exists: a
+ * 24-character hex digest identifies an account to the plugin, but to the
+ * person reading the answer it identifies nothing.
  */
 function describeAccount(credential: WorkBuddyCredential): string {
+  const name = preferredAccountName(credential)
+  if (name !== '') return name
   if (credential.uin !== undefined && credential.uin !== '') return credential.uin
-  if (credential.nickname !== undefined && credential.nickname !== '') return credential.nickname
   return workbuddyAccountId(credential)
 }
 
@@ -1208,9 +1230,20 @@ function clippedUpstreamText(text: string, limit: number): string {
  * later turn will fail the same way until that line is changed.
  *
  * Each entry also says whether the plugin's own neutralisation already covers
- * it. An entry marked "not in the plugin's list" is the actionable one: that
- * opening goes on the wire verbatim, so either the host wrote it or the
- * gateway's list grew.
+ * it. An entry marked "not in the plugin's list" is the actionable one: either
+ * the host wrote it or the gateway's list grew.
+ *
+ * WHAT THAT MARKER MAY NOT SAY (issue #213). It used to read 「网关可能新增了
+ * 词条」, and a reporter read it as "this opening went out verbatim" — then
+ * reported that the three `assistant` openings the gate had named were never
+ * neutralised at all. They were: `forceNeutralHead` puts the head in front of
+ * every scanned opening regardless of the list (since 4.15.1), so the request
+ * that was refused for the third time had heads on all of them. The marker
+ * describes the FIRST attempt and only the opening's FIRST LINE; the gateway
+ * matches an exact substring anywhere in the text, so a first line that is
+ * absent from the snapshot says nothing about the message as a whole. Both of
+ * those are stated in the reply's closing sentence, which is the part a
+ * reporter actually quotes back at us.
  *
  * Capped at {@link CHANNEL_EVIDENCE_LIMIT} entries: a session can carry dozens
  * of system/assistant messages, and a wall of them would bury the one that
@@ -1224,7 +1257,7 @@ function channelEvidenceText(bodyJson: string): string {
     .map(entry => {
       const label = entry.neutralized
         ? '（插件已加中性头）'
-        : '（不在插件已知名单里，网关可能新增了词条）'
+        : '（不在插件已知名单里，仅指首行）'
       const span = entry.closing === undefined
         ? `，共 ${entry.textLength} 字`
         : `，首尾为「${entry.closing}」，共 ${entry.textLength} 字`
@@ -1463,6 +1496,20 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     ? options.extraInjectedPrefixes.filter(entry => typeof entry === 'string' && entry !== '')
     : []
   const sessionTitleOptions = options.sessionTitle ?? {}
+  /**
+   * Route B (opt-in), read LIVE so the card toggle works without a reload.
+   * pi-ai stamps the host session id on the loopback request as
+   * `x-session-affinity`; we read ONLY that trusted, loopback+bearer-gated
+   * header and map it to a domain-separated digest. The id is never logged,
+   * never forwarded verbatim, and an absent/oversized value is ignored.
+   */
+  const sessionConversationIdEnabled = options.sessionConversationId
+  const readSessionConversationId = (req: IncomingMessage): string | undefined => {
+    if (sessionConversationIdEnabled?.() !== true) return undefined
+    const raw = req.headers['x-session-affinity']
+    const value = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw[0] : undefined
+    return value === undefined ? undefined : conversationIdFromSessionId(value)
+  }
 
   // Per-process shared secret. Lives only in memory; the adapter resolves it
   // as the OpenAI apiKey, which pi-ai sends as `Authorization: Bearer ...`.
@@ -1660,13 +1707,27 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       writeOpenAIError(res, 415, 'unsupported_media_type', 'Content-Type must be application/json')
       return
     }
+    const controller = new AbortController()
+    // Watch the response before account preparation as well as model streaming.
+    //
+    // `req.on('close')` cannot express "the client hung up" here: Node emits it
+    // as soon as the request STREAM ends, independently of whether the response
+    // reader is still connected. Listening before `readBody` would cancel normal
+    // requests; listening afterwards missed real disconnects in earlier tests. The
+    // response's `close` fires on actual socket teardown instead, which is the
+    // event that means the reader is gone: mid-flight it aborts the upstream
+    // call, and on a normal completion it arrives after `res.end` and changes
+    // nothing.
+    res.on('close', () => controller.abort())
+
     // Let the plugin point the store at whoever the pool's ranking picks for
     // this request BEFORE resolving. Failure is not fatal: the request then goes
     // to whatever the store already had, which is the user's own account — the
     // same behaviour as a plugin with no pool at all.
-    await prepareAccount?.().catch(error => {
+    await prepareAccount?.(controller.signal).catch(error => {
       logger?.warn('dsh-connect-workbuddy: pool account selection failed', error)
     })
+    if (controller.signal.aborted) return
 
     let credential
     try {
@@ -1676,6 +1737,11 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       return
     }
 
+    // Route B: computed ONCE per request, from the loopback-only affinity
+    // header, and reused across EVERY attempt (preferred, channel-reject
+    // ladder, and account failover) so the same logical request keeps one
+    // conversation id no matter which rung answers it.
+    const sessionConversationId = readSessionConversationId(req)
     const raw = (await readBody(req)).toString('utf8')
     const prepared = rewriteSessionTitleModel(prepareChatBody(raw, {
       keepPromptLast: keepPromptLastEnabled,
@@ -1695,20 +1761,6 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         logger?.warn('dsh-connect-workbuddy: body report failed', error)
       }
     }
-
-    const controller = new AbortController()
-    // Watch the RESPONSE, not the request.
-    //
-    // `req.on('close')` cannot express "the client hung up" here: Node emits it
-    // as soon as the request STREAM ends — which `readBody` has already done —
-    // so a listener attached after the read never fires at all (measured: the
-    // signal stayed un-aborted through a real disconnect), and one attached
-    // BEFORE the read fires immediately and would abort every request. The
-    // response's `close` fires on actual socket teardown instead, which is the
-    // event that means the reader is gone: mid-flight it aborts the upstream
-    // call, and on a normal completion it arrives after `res.end` and changes
-    // nothing.
-    res.on('close', () => controller.abort())
 
     // Retry the SAME prepared body against the pool's other usable accounts,
     // in the plugin's order, until one serves it or none is left.
@@ -1737,7 +1789,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     const preferred = startPerturbed
       ? perturbChannelFingerprints(prepared, channelPerturbation === 'always') ?? prepared
       : prepared
-    let result = await client.chatStream(credential, preferred, controller.signal)
+    let result = await client.chatStream(credential, preferred, controller.signal, sessionConversationId)
     // A refused PERTURBED body means the rule changed under us: fall back to the
     // plain ladder and let it rediscover what works. Without this the plugin
     // could keep sending a shape that no longer helps, forever. `always` is the
@@ -1745,7 +1797,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     if (channelNeedsPerturbation && !result.ok && result.kind === 'channel_reject') {
       channelNeedsPerturbation = false
       logger?.warn('dsh-connect-workbuddy: a perturbed body was refused too; clearing the learned preference and retrying from the plain form')
-      result = await client.chatStream(credential, prepared, controller.signal)
+      result = await client.chatStream(credential, prepared, controller.signal, sessionConversationId)
     }
 
     /**
@@ -1787,14 +1839,14 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       const forced = forceNeutralHead(prepared)
       if (forced !== undefined) {
         logger?.warn('dsh-connect-workbuddy: the channel gate refused the body; retrying once with the neutral head forced in front of every opening')
-        result = await client.chatStream(credential, forced, controller.signal)
+        result = await client.chatStream(credential, forced, controller.signal, sessionConversationId)
         retriedWithForcedHead = true
       }
       if (!result.ok && result.kind === 'channel_reject' && !controller.signal.aborted) {
         const rescued = perturbChannelFingerprints(forced ?? prepared)
         if (rescued !== undefined) {
           logger?.warn('dsh-connect-workbuddy: the channel gate refused the body again; retrying once with an invisible perturbation of the scanned text')
-          result = await client.chatStream(credential, rescued, controller.signal)
+          result = await client.chatStream(credential, rescued, controller.signal, sessionConversationId)
           retriedWithPerturbation = true
           // THE PERTURBATION IS WHAT WORKED, so remember it: the next request
           // in this process starts perturbed and skips both doomed attempts.
@@ -1811,7 +1863,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         const dense = perturbChannelFingerprints(forced ?? prepared, true)
         if (dense !== undefined) {
           logger?.warn('dsh-connect-workbuddy: the channel gate refused the sparse perturbation too; retrying once with a dense word-boundary perturbation')
-          result = await client.chatStream(credential, dense, controller.signal)
+          result = await client.chatStream(credential, dense, controller.signal, sessionConversationId)
           retriedWithDensePerturbation = true
           // Dense is the strongest form; remembering it is safe only for the
           // `failure` policy, which exists to learn from a successful rescue.
@@ -1923,7 +1975,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       switchedFrom ??= describeAccount(credential)
       switchedBecause ??= failoverReasonText(result)
       credential = next
-      result = await client.chatStream(credential, prepared, controller.signal)
+      result = await client.chatStream(credential, prepared, controller.signal, sessionConversationId)
     }
     // The final attempt's failure — recorded only if the loop did not already
     // record it (it does not: the loop records each attempt as it starts the
@@ -2162,9 +2214,13 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         const message =
           `workbuddy 上游失败：${failoverReasonText(result)}（http ${result.status}）${note}${stamp}。${memberNote}${evidence}` +
           '该请求被 WorkBuddy 网关的渠道校验拦截，上游把它描述成「不是官方客户端发出的」，但那是误导性文案：' +
-          '网关匹配的是每一条 system 与 assistant 消息的开头，与账号、积分、额度、网络都无关，换账号或换区域也不会改变结果。' +
+          '网关扫描每一条 system 与 assistant 消息（开头做前缀匹配，正文做精确子串匹配），与账号、积分、额度、网络都无关，换账号或换区域也不会改变结果。' +
           '插件已对已知的第三方 agent 指纹做归一化' + retryNote +
-          '；若上面标着「不在插件已知名单里」的开头来自宿主或其他插件，请修改该提示；新的指纹可反馈到 issue 里'
+          (retriedWithForcedHead
+            ? '；这次重试里每一条被扫描消息都已经加了中性头，仍然被拒，说明卡点不在这些开头本身'
+            : '') +
+          '。上面标着「不在插件已知名单里」的，只说明该消息的首行不是已知指纹，既不表示这条消息没被处理，也不表示它一定有问题；' +
+          '如果这些消息确实有问题，命中的更可能是中段的某一句。请把这条报错整段反馈到 issue 里——首行之外的线索只能从完整请求里找'
         writeOpenAIError(res, KIND_STATUS[result.kind], result.kind, message, hostErrorCode(result.kind))
         return
       }
@@ -2199,7 +2255,15 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // itself (issue #83), and the reader cannot act on the generic sentence:
       // the remedy is unticking one checkbox, not "adjust the request".
       const refusedTier = reasoningTierRefusal(result)
+      // Issue #253: a tool-definition refusal (11129) is the OTHER parameter
+      // rejection whose real remedy lives nowhere in the upstream's reply —
+      // whose advice is "start a new task or switch models", pointing at
+      // neither the tools nor the plugin. Recognised by CODE here rather than
+      // given a kind of its own: `client` already means "no account can help"
+      // and already skips failover, so this stays an ADVICE change only.
+      const toolSchemaRefused = result.kind === 'client' && isToolSchemaRejectBody(result.message)
       const receipt = refusedTier
+        ?? (toolSchemaRefused ? toolSchemaRejectAdvice() : undefined)
         ?? detail?.tips
         ?? detail?.displayMsg
         ?? clippedUpstreamText(result.message, 400)
@@ -2209,11 +2273,16 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // The pool sentence is emitted only when a search really produced a verdict.
       const advice = refusedTier !== undefined
         ? '这不是账号或网络问题：该模型实测拒绝「off」推理档位，请到模型卡片里取消该行的「可关闭思考」勾选后重试'
-        : result.kind === 'client'
-          ? '该请求被上游按参数拒绝：与网络、账号、额度都无关，换账号也不会改变结果，请按上面的提示调整后重试'
-          : shortfall === undefined
-            ? ''
-            : '建议换一个模型继续，或稍后等待该账号的额度恢复'
+        : toolSchemaRefused
+          // The upstream's own tips ("请新建任务，或换个模型") are REPLACED for
+          // this family: they send the reader to two remedies that cannot work,
+          // and issue #253 is the record of what that costs.
+          ? '按上面列出的写法检查工具定义；换模型只是绕开，不会修好它'
+          : result.kind === 'client'
+            ? '该请求被上游按参数拒绝：与网络、账号、额度都无关，换账号也不会改变结果，请按上面的提示调整后重试'
+            : shortfall === undefined
+              ? ''
+              : '建议换一个模型继续，或稍后等待该账号的额度恢复'
       // `displayTips` and most `msg` bodies already end in a full stop, so gluing
       // an advice sentence on would read "。。" — the upstream's sentence is left
       // exactly as it arrived, minus that final stop, and the join supplies one.
@@ -2231,9 +2300,22 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // ("请精简内容") the host could not act on. The English clause goes FIRST so
       // a detector reading the head of the message sees it, and the upstream's
       // own sentence stays right after it so the human still gets the real advice.
+      // ISSUE #258: a request refused because its BODY exceeded a local byte
+      // ceiling is, from the host's point of view, the same situation as a
+      // token overflow — the fix is to fold history and retry, and the host's
+      // ladder keys on the English phrase. Without this marker the refusal
+      // reached the host as a plain `client` 400, which it will not recover
+      // from, so the same oversized body was re-sent on every attempt.
+      //
+      // The upstream's own sentence is still the receipt right after it (see
+      // `receipt` above), so nothing is rewritten or disguised: the marker is an
+      // ADDITIONAL clause, and the real cause stays readable.
+      const bodyOversize = isBodyOversizeRefusal(result.message)
       const overflow = isContextTooLongBody(result.message)
         ? `${CONTEXT_OVERFLOW_MARKER}。`
-        : ''
+        : bodyOversize
+          ? `${BODY_OVERSIZE_MARKER}。`
+          : ''
       const body = `${overflow}${advice === '' ? receipt : `${receipt.replace(/[。.]$/u, '')}。${advice}`}`
       writeOpenAIError(
         res,
@@ -2289,7 +2371,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       const retryTried = [...triedAccountIds, workbuddyAccountId(credential)]
       let retryCredential = credential
       for (;;) {
-        const attempt = await client.chatStream(retryCredential, prepared, controller.signal)
+        const attempt = await client.chatStream(retryCredential, prepared, controller.signal, sessionConversationId)
         if (attempt.ok) {
           // The first attempt's held bytes are dropped, not shown: showing them
           // and then the retry would be the two-answers-spliced-together failure

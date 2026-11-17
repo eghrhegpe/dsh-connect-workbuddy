@@ -24,7 +24,7 @@ import { describe, expect, it } from 'vitest'
  * So the claim is pinned in two directions:
  *
  * 1. **Closed set.** The slots registered from `src/client/index.tsx` are
- *    exactly the four the design names. A fifth one is not forbidden — but it
+ *    exactly the ones the design names. A further one is not forbidden — but it
  *    must be a deliberate act, so it fails here first and names the reason.
  * 2. **Conditional contract.** IF the source ever touches the reasoning-body
  *    surfaces, THEN it must also read `rawText`. That is the whole rc.5
@@ -48,8 +48,10 @@ const SRC = fileURLToPath(new URL('src/', repoRoot))
  * thing the first case below refuses.
  */
 const CLAIMED_SLOTS: Record<string, string> = {
+  'settings.section': 'the configuration page itself (list slot, id owned by this plugin, order 35)',
+  'settings.section.icon': 'that page\'s nav glyph, addressed by the SAME id (unmatched ids never render)',
   'conversation.input.right': 'composer-row credit capsule (order 4, before the model picker)',
-  'conversation.input.model.label': 'load badge in the model picker (single, priority -0.5)',
+  'conversation.input.model.label': 'load badge in the model picker (single cell; the priority is MODEL_LABEL_PRIORITY, deliberately not repeated here so it cannot go stale)',
   'conversation.composer.dock': 'stats credits row (order 10) and CLI live row (order 11)',
   'shell.quota-notice': 'frame-wide quota notice chain contributor',
   'sidebar.panellist': 'sidebar nav row (order 2) that opens the WorkBuddy full page',
@@ -109,7 +111,7 @@ function filesMentioning(slot: string): string[] {
 }
 
 describe('the plugin claims a closed, documented set of host slots', () => {
-  it('registers exactly the four slots the design names', () => {
+  it('registers exactly the slots the design names', () => {
     // A fifth entry here is not automatically wrong. It means this plugin's
     // "which host surface are we on" answer changed, so the rc.5 review's
     // premise has to be re-read before the slot is added. Failing here is how
@@ -197,6 +199,39 @@ describe('the plugin claims a closed, documented set of host slots', () => {
 })
 
 describe('the rc.5 review stays reachable from the code that depends on it', () => {
+  it('keeps the 0.2.2-rc.1 review, and it names the deprecation and the type gap', () => {
+    // Same POLICY idea as the rc.5 case below: the rc.1 review concluded "no
+    // change needed" and recorded the two things a future upgrade must not
+    // forget — the deprecated `stateOf` read and the two profile fields the
+    // 0.2.2 type surface made required. If the document disappears, the only
+    // place that says so goes with it.
+    const doc = readFileSync(fileURLToPath(new URL('docs/DSH-0.2.2-RC1-FOLLOWUP.md', repoRoot)), 'utf8')
+    expect(doc).toContain('无需改动')
+    expect(doc).toContain('stateOf')
+    expect(doc).toContain('maxRequestImages')
+    expect(doc).toContain('snapshot(session, [\'workingDirectory\'])')
+  })
+
+  it('keeps the 0.2.2-rc.2 review, and it records what the rc.1 one could not see', () => {
+    // The rc.2 review is the one that ACTED on the rc.1 items, and it is the
+    // only place that explains three facts a future reader cannot recover from
+    // the code:
+    //
+    //   1. why `maxRequestImages` is pinned absurdly high instead of at the
+    //      host's 50 (adopting 50 would silently narrow this route);
+    //   2. that pi-ai 1.3 DISCARDS a foreign thinking block, so the repair is a
+    //      no-op there and the premise tests must measure rather than assume;
+    //   3. that pi-ai has to move in lockstep with the dsh line, because
+    //      `providers/all` is missing an export in 0.85.1 — a startup failure.
+    const doc = readFileSync(fileURLToPath(new URL('docs/DSH-0.2.2-RC2-FOLLOWUP.md', repoRoot)), 'utf8')
+    expect(doc).toContain('maxRequestImages')
+    expect(doc).toContain('1.3.0')
+    expect(doc).toContain('snapshot')
+    // The lockstep claim, stated as the failure it causes rather than as a
+    // version rule: "启动失败，不是类型错误" is the sentence a reader needs.
+    expect(doc).toContain('启动失败')
+  })
+
   it('keeps the rc.5 follow-up document, and it names the reasoning-body change', () => {
     // POLICY assertion, not a behaviour one: nothing fails at runtime if the
     // review is deleted, so the only way it stays findable is that something
@@ -207,5 +242,101 @@ describe('the rc.5 review stays reachable from the code that depends on it', () 
     expect(doc).toContain('conversation.chat.reasoning.body')
     // The conclusion has to be legible without reading the whole document.
     expect(doc).toContain('无需改动')
+  })
+
+  it('keeps the 0.2.2-rc.3 review, and it records the two facts only that round saw', () => {
+    // The rc.3 review concluded "no source change" — which is exactly the kind
+    // of conclusion that gets deleted as noise. Two things would be lost with
+    // it, and neither is recoverable from the code:
+    //
+    //   1. `hoc` is a slot kind this plugin deliberately does NOT recognise.
+    //      Without this note, the fallback in `declaredSlotKind()` reads like an
+    //      oversight rather than the conservative choice it is.
+    //   2. `dsh-invariants` was an override pinning a version that was never
+    //      published, and it survived a year because nothing resolved it. That
+    //      is the check a future upgrade round must repeat, so the document has
+    //      to keep the method, not just the outcome.
+    const doc = readFileSync(fileURLToPath(new URL('docs/DSH-0.2.2-RC3-FOLLOWUP.md', repoRoot)), 'utf8')
+    // The dead-override finding, stated as the package that caused it.
+    expect(doc).toContain('dsh-invariants')
+    // The `hoc` CONCLUSION, not merely the word: `hoc` also appears in the
+    // diff table as `kind: 'hoc'`, so a bare `toContain('hoc')` stays green
+    // after the reasoning is deleted. This exact sentence is the part that
+    // tells a future reader the fallback is deliberate.
+    expect(doc).toContain('遇到 `hoc` 归 `undefined`')
+    expect(doc).toContain('declaredSlotKind')
+    // The conclusion has to be legible without reading the whole document.
+    expect(doc).toContain('无需改')
+  })
+})
+
+/**
+ * THE WIDE PAGE AND THE SIDEBAR ROW ARE INDEPENDENT.
+ *
+ * They used to share one lifetime, both owned by `syncPanelRegistration`, so the
+ * page existed only while the optional sidebar nav row was switched on. The row
+ * claims a GLOBAL nav seat and defaults to OFF, so on a default install the page
+ * was unreachable — which is what made the composer readout's button impossible
+ * to ship (there was nothing to open).
+ *
+ * The page is what the readout's button opens, via `layout.selectPanel(key)`;
+ * that call THROWS for an unregistered key. So the invariant is: `main` is
+ * registered unconditionally, and only the nav row is conditional.
+ */
+describe('the full page is registered independently of the optional sidebar row', () => {
+  const source = read('client/index.tsx')
+
+  it('registers main from the always-on slot list', () => {
+    // The always-on set is the array literal returned by `registerAllSlots`.
+    // If `registerMainPage()` is not in it, the page is back behind the opt-in
+    // switch and the readout's button would throw on press.
+    const list = /const registerAllSlots = \(\): Array<\(\) => void> => \[([\s\S]*?)\]\.filter/u.exec(source)?.[1] ?? ''
+    expect(list, 'registerAllSlots not found').not.toBe('')
+    expect(list, 'the full page must be registered unconditionally')
+      .toContain('registerMainPage()')
+    expect(list, 'the nav ROW must stay conditional, owned by syncPanelRegistration')
+      .not.toContain('registerPanelRow()')
+  })
+
+  it('registers the nav row only from the opt-in switch', () => {
+    const sync = /const syncPanelRegistration = \(\): void => \{([\s\S]*?)\n    \}/u.exec(source)?.[1] ?? ''
+    expect(sync, 'syncPanelRegistration not found').not.toBe('')
+    expect(sync, 'the opt-in gate must still guard the row').toContain('if (!sidebarPanelWanted()) return')
+    expect(sync, 'the gated half is the ROW, not the page').toContain('registerPanelRow()')
+    expect(sync, 'the page must NOT be re-registered with the row').not.toContain('registerMainPage()')
+  })
+
+  it('opens the page through the host layout service, guarding its throw', () => {
+    // `layout.selectPanel` throws when the key is unregistered (a trimmed
+    // profile). The catch must be INSIDE the entry: a click handler that throws
+    // is a broken button with a console error, not an honest "cannot".
+    const fn = /const openFullPage = \(\): boolean => \{([\s\S]*?)\n    \}/u.exec(source)?.[1] ?? ''
+    expect(fn, 'openFullPage not found').not.toBe('')
+    expect(fn, 'must ask the layout service').toContain('selectPanel(PANEL_ID)')
+    expect(fn, 'must survive a refused key').toContain('catch')
+    expect(fn, 'must report failure rather than throwing').toContain('return false')
+  })
+
+  it('gives BOTH readout seats the same settings opener', () => {
+    // The two seats render the SAME component, so a prop wired into one and not
+    // the other makes a control appear or vanish depending on a setting that
+    // has nothing to do with it. (That is exactly how the button went missing
+    // once: the composer seat had it and the stats seat did not.)
+    const wired = source.match(/onOpenSettings: openSettingsSection/gu) ?? []
+    expect(wired, 'both the composer and stats seats must wire the opener').toHaveLength(2)
+    expect(source, 'the readout must be given the settings opener')
+      .not.toContain('onOpenSettings: openFullPage')
+  })
+
+  it('never leaves the opener undefined, because the button renders only when it exists', () => {
+    // A host service probed with `ctx.get` at registration time is `undefined`
+    // on a profile whose provider applies later, and the renderer caches
+    // `inject()` results by entry identity — so a `undefined` captured then is
+    // permanent. The opener must therefore be a value that EXISTS from the
+    // start, which is why it drives the shell's chrome instead of a service.
+    const decl = /const openSettingsSection = \(\): boolean =>/u.exec(source)
+    expect(decl, 'the opener must be a function value, not a late-assigned let').not.toBeNull()
+    expect(source, 'the opener must not depend on a probed service to exist')
+      .toMatch(/const openSettingsSection = \(\): boolean => openWorkBuddySettingsSection\(\{/u)
   })
 })

@@ -27,11 +27,13 @@
  * @module dsh-connect-workbuddy/upstream
  */
 
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WorkBuddyCredential } from './auth.ts'
+import { CN_GATEWAY_DEFAULT, resolveCnGateway } from './cn-gateway.ts'
+import type { CnGatewayResolution } from './cn-gateway.ts'
 import { deriveDeviceId } from './device-id.ts'
 import type { WorkBuddyDeviceProfile, WorkBuddyDeviceProfileLookup } from './device-profile.ts'
 import { ensureDeviceSalt } from './device-salt.ts'
@@ -524,6 +526,51 @@ const CLIENT_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
 const PRODUCT_UA = 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0'
 
 /**
+ * The GLOBAL gateway's app channel: `WorkBuddy/<version>` with no CLI segment.
+ *
+ * This exists because the paragraph above is only true for the CN gateway.
+ * Measured on the global gateway on 2026-11-06, same token, same URL, only
+ * this header differing, each shape read 3–30 times with identical results:
+ *
+ *   | User-Agent                                     | global `/v3/config` answer                       |
+ *   | ---                                            | ---                                              |
+ *   | `WorkBuddy/5.8.3`                               | 23 models, 1 agent (`cli` roster of 21),         |
+ *   |                                                | `hy-image-3.5` + `kling-video-v3`,                |
+ *   |                                                | `max-model` / `hy4free` / `hy4std` present       |
+ *   | `WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0`  | 39 models, 14 agents, NO `cli` roster,           |
+ *   |                                                | `hy-image-3.5` GONE,                             |
+ *   |                                                | `max-model` / `hy4free` / `hy4std` GONE          |
+ *   | `CLI/2.63.2 CodeBuddy/2.63.2`                  | 28 models, 16 agents (`cli` roster of 26),       |
+ *   |                                                | `deepseek-v4.1-flash` at `x0.00`                 |
+ *
+ * So on the global gateway a trailing `CLI/…` segment selects a THIRD
+ * document — the poorest of the three — while on the CN gateway that same
+ * composite string is the richest one (62 models + 8 promos). The two
+ * gateways genuinely disagree, which is why {@link PRODUCT_UA} must NOT be
+ * "fixed" globally: doing so collapses CN from 61 models + a 17-row `cli`
+ * roster down to 39 models with no roster at all (measured, same token).
+ */
+const APP_CHANNEL_UA = 'WorkBuddy/5.8.3'
+
+/**
+ * The CLI channel's product identity, used to read the SECOND global document.
+ *
+ * Deliberately not a reference to {@link CLIENT_UA} even though the strings are
+ * equal today: that constant is a CHAT contract pinned to the versions the
+ * conversation-identity triple was verified against, while this one only
+ * selects a catalog. A future chat-contract bump must not silently move the
+ * discovery channel with it.
+ *
+ * Why read it at all: the plugin CHATS as the CLI agent, and the global CLI
+ * document publishes eight chat models the app document does not mention —
+ * `fast-model`, `balanced-model`, `primary-model`, `deepseek-v4.1-flash`,
+ * `hy4-preview`, `gpt-5.5`, `gpt-5.4`, `glm-5.2`. Reading only the app
+ * document hid the CLI's own `x0.00` DeepSeek row while that row answered
+ * HTTP 200 over the plugin's own chat channel. See {@link mergeModelRosters}.
+ */
+const CATALOG_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
+
+/**
  * The app version inside {@link PRODUCT_UA}, for headers that need it alone.
  *
  * Derived from the UA instead of repeated as a literal: the `X-IDE-Version`
@@ -1001,6 +1048,71 @@ export function isContextTooLongBody(body: string): boolean {
   return CONTEXT_TOO_LONG_CODE.test(body)
 }
 
+/** The tool-schema refusal (issue #253). */
+const TOOL_SCHEMA_REJECT_CODE = 11129
+
+/**
+ * Whether this body is the upstream refusing a TOOL DEFINITION (issue #253).
+ *
+ * `11129` arrives as `{"code":11129,"msg":"invalid function call parameters"}`
+ * with `extError.code: "invalid_function_parameters"`. Its `param` field is an
+ * EMPTY STRING — the upstream knows the definition is wrong but never says
+ * which tool or which keyword — so the plugin is the only party that can turn
+ * this into an actionable sentence.
+ *
+ * Read by CODE rather than by the wording, for the reason every other code
+ * reader in this module does it: the same `msg` is short and generic enough that
+ * a request id or a prompt could contain the phrase, while `11129` has so far
+ * only ever meant this. Recognising it changes ADVICE ONLY — the kind stays
+ * `client`, which already means "refused on parameters, no account can help" and
+ * already skips failover. Giving it a kind of its own would move it out of that
+ * bucket and silently change retry behaviour, which is a much larger claim than
+ * the evidence supports.
+ */
+export function isToolSchemaRejectBody(body: string): boolean {
+  return statesBusinessCode(body, TOOL_SCHEMA_REJECT_CODE)
+}
+
+/**
+ * Which schema keywords the rewrite in {@link normalizeToolSchemas} can fix,
+ * for the reply's advice (issue #253).
+ *
+ * Deliberately a FIXED LIST rather than a parse of the offending body: the
+ * upstream never names the keyword, and the plugin has already rewritten every
+ * one of these on the way out. If a request still gets `11129` after that
+ * rewrite, the cause is a keyword this build does not know — so the advice has
+ * to say "something else", not repeat the shapes it already handled.
+ *
+ * KEPT IN STEP WITH THE REWRITE, by hand. It listed only the four draft-4
+ * shapes for a while AFTER the type repair had landed, so a reader who hit a
+ * surviving `11129` was told the plugin had tried four things when it had tried
+ * the whole class — the exact "confident, wrong, and unhelpful" reply that this
+ * function exists to replace. When `normalizeMetaSchemaTypes` learns a new
+ * family, this string has to learn it too.
+ */
+const TOOL_SCHEMA_REWRITTEN_KEYWORDS = '元组式 `items`、布尔 `exclusiveMinimum`/`exclusiveMaximum`、`required` 非数组或含重复项、外部 `$ref`'
+  + '，以及关键字的值类型写错（如 `title: 1`、`minimum: "0"`、`allOf: {}`、`type: []`、`enum`/`examples` 写成标量）'
+
+/**
+ * One actionable sentence for a `11129` refusal, naming what was already fixed
+ * and what the user can still do.
+ *
+ * WHY THE PLUGIN MUST SPEAK HERE. The upstream's own advice is "请新建任务，或换
+ * 个模型" — and issue #253's reporter spent a day on account swaps, re-logins and
+ * a reinstall because nothing in that sentence points at a TOOL DEFINITION. The
+ * plugin rewrites the four known shapes automatically, so a surviving `11129`
+ * means either (a) the offending definition is one of a further shape this build
+ * does not know, or (b) a tool supplied by a third-party bundle/MCP server is
+ * sending something the gateway will not take. Both are actionable, and neither
+ * is "switch accounts".
+ */
+export function toolSchemaRejectAdvice(): string {
+  return '这次是工具定义被拒，与账号、积分、额度、网络都无关，换账号或重试都不会改变结果。'
+    + `插件已自动改写过这些上游不接受的写法：${TOOL_SCHEMA_REWRITTEN_KEYWORDS}；仍被拒说明还有别的写法。`
+    + '最快的验证是关掉提供该工具的能力（例如浏览器自动化、某个 MCP server 或第三方插件）后重发同一句话——'
+    + '能通过就说明是那个工具的定义有问题，把它的参数结构贴到 issue 里即可定位'
+}
+
 /**
  * An English clause the HOST's overflow detector recognises, for issue #101.
  *
@@ -1012,6 +1124,69 @@ export function isContextTooLongBody(body: string): boolean {
  * its comments avoiding.
  */
 export const CONTEXT_OVERFLOW_MARKER = 'prompt is too long (upstream code 11115)'
+
+/**
+ * The marker for a request refused because its BODY BYTES exceed a local limit
+ * (issue #258).
+ *
+ * Deliberately the SAME English head pi-ai's `OVERFLOW_PATTERNS` already
+ * matches (`prompt is too long`), with a parenthetical naming the real cause.
+ * The host's rescue ladder keys on that phrase and on nothing else, so a
+ * refusal it must recover from has to carry it — see the #101 comment in
+ * `src/shim.ts` for how the 11115 case arrived at the same shape.
+ *
+ * The parenthetical is NOT the bili code. Naming another plugin's identifier
+ * here would be plugin-specific code in this plugin's body — the line
+ * `docs/DESIGN.md` §零 draws — and the code would keep describing a dependency
+ * that may be gone tomorrow. What this string states is the fact that matters:
+ * the request was too large to send.
+ */
+export const BODY_OVERSIZE_MARKER = 'prompt is too long (request body exceeded the local byte limit)'
+
+/**
+ * Whether this text reports a body-size refusal rather than a token overflow
+ * (issue #258).
+ *
+ * A local proxy/gateway in front of the provider may refuse a request whose
+ * serialized body exceeds some byte ceiling it enforces. Measured shapes, from
+ * a real report:
+ *
+ *   bili_gate_oversize_refusal_unattributed_bytes
+ *   (8,401,132 B > 8,388,608 B)
+ *   "unattributed oversized model request refused locally with a 422"
+ *
+ * MATCHED BY MEANING, NOT BY NAME. That is the crux of the design decision
+ * here: matching a plugin's identifier would be the "special-case another
+ * plugin" this project forbids, while matching "a request body was too large"
+ * is the same kind of reader as every other measured-wording matcher in this
+ * module. A refusal that only says `oversize`/`too large` in BYTES is the class;
+ * which component produced it is not this plugin's business, and a future
+ * component with different wording that still says so is covered for free.
+ *
+ * What is deliberately NOT matched: `too_many_tokens`, `context length
+ * exceeded`, `11115` and friends. Those are TOKEN overflow, which the host
+ * already recovers from on its own; treating them here would make two
+ * authorities compete over the same failure.
+ */
+export function isBodyOversizeRefusal(text: string): boolean {
+  if (text === '') return false
+  const lower = text.toLowerCase()
+  // The byte-comparison shape ("8,401,132 B > 8,388,608 B") is the most
+  // specific evidence, and the one every measured refusal carried.
+  if (/[\d,]{4,}\s*b\s*>\s*[\d,]{4,}\s*b/u.test(lower)) return true
+  // "request-body limit" names a BYTE ceiling by construction — a token limit is
+  // never described that way — so it stands on its own.
+  if (lower.includes('request-body limit') || lower.includes('request body limit')) return true
+  const oversize = lower.includes('oversize')
+  const localByte = lower.includes('byte limit')
+  const localRefusal = lower.includes('refused locally')
+  // "byte limit" IS a byte ceiling, stated plainly — it needs no second word.
+  if (localByte) return true
+  // `oversize` alone is too weak: an upstream can say "oversized" about an
+  // IMAGE, and folding history would not fix that. It has to be paired with an
+  // explicit "refused locally" that names a body.
+  return oversize && localRefusal
+}
 
 /**
  * Wording that identifies the CHANNEL half of `11128` (the other halves being
@@ -1552,12 +1727,33 @@ export function globalBase(domain: string): string {
   return GLOBAL_BASE
 }
 
-function chatBase(credential: WorkBuddyCredential): string {
-  return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : CN_CHAT_BASE
+/**
+ * The CN gateway base for this process, resolved ONCE at construction.
+ *
+ * Empty means "no override", and then the constant is used — the pre-#220
+ * behaviour, byte for byte. A non-empty value has already passed
+ * `resolveCnGateway`'s allowlist, so this is a validated host and not whatever
+ * happened to be in the settings file.
+ *
+ * Deliberately injected rather than read from config at each call site: the CN
+ * base feeds a Bearer token, so "which host" must be decided in exactly one
+ * place that can be pointed at and audited, not re-derived by ten request
+ * builders. The class also swaps it when the setting changes (the mount
+ * reconstructs the client on a volatile update).
+ */
+function chatBase(credential: WorkBuddyCredential, cnBase?: string): string {
+  if (regionOf(credential.domain) === 'global') return globalBase(credential.domain)
+  return cnBase === undefined || cnBase === '' ? CN_CHAT_BASE : cnBase
 }
 
-function billingBase(credential: WorkBuddyCredential): string {
-  return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : CN_BILLING_BASE
+function billingBase(credential: WorkBuddyCredential, cnBase?: string): string {
+  if (regionOf(credential.domain) === 'global') return globalBase(credential.domain)
+  // The billing host follows the override too, and MUST: in the network #220 is
+  // about, `www.codebuddy.cn` is filtered on the same SNI rule as
+  // `copilot.tencent.com` (the reporter measured all three CN brand hosts
+  // reset). An override that fixed chat but left check-in and credits on a
+  // blocked host would look like a half-broken plugin rather than a workaround.
+  return cnBase === undefined || cnBase === '' ? CN_BILLING_BASE : cnBase
 }
 
 function originReferer(credential: WorkBuddyCredential): string {
@@ -1635,12 +1831,21 @@ function commonHeaders(
  * extras is satisfied by the triple without it. Hence exactly three.
  *
  * VALUES. The gateway does not verify where these ids come from — any well-formed
- * UUID passes — so nothing here is a secret and nothing is persisted. They are
- * still freshly generated per request, as the official client generates
- * its own per call: reusing one value across requests would forge a
- * conversation identity the plugin does not actually have, and the first thing
- * that would break is the upstream's own correlation of a session it is being
- * told about twice under one id.
+ * UUID passes — so nothing here is a secret and nothing is persisted.
+ *
+ * DEFAULT: `X-Conversation-ID` is freshly generated per request, like the other
+ * two ids. That is the shape the gate was bisected with and the shape the tests
+ * below pin; it is also the shape the plugin has always sent on this path. There
+ * is an OPT-IN A/B mode (`stableConversationId`, see
+ * {@link deriveStableConversationId}) that instead pins a v4-SHAPED value derived
+ * from the request's stable prefix — a prefix-derived AFFINITY KEY, not a host
+ * session id. Only `X-Conversation-ID` is pinned: the request, message and root
+ * ids stay per-request. This switch exists for an offline single-variable hit-rate
+ * comparison; it makes NO claim about how the upstream keys or partitions any
+ * cache, and it does not prove that stable ids improve anything. The mode is OFF
+ * by default — enabling it changes a byte the gateway sees, and a hypothesis is
+ * not a reason to change the default shape for every account before it has been
+ * measured. See docs/STABLE-KEY-SEMANTICS.md.
  *
  * APPLIED TO BOTH REGIONS on purpose. The CN gateway tolerates their absence
  * today, so this is harmless there — and a header that is only ever sent on one
@@ -1648,17 +1853,20 @@ function commonHeaders(
  * from the CN side. One code path, both regions.
  *
  * @returns the three headers (four when the usage identity is on, which adds
- * `X-Request-ID`), every value distinct.
+ * `X-Request-ID`). By default every value is distinct and fresh; in the opt-in
+ * stable mode only `X-Conversation-ID` is pinned to a prefix-derived affinity
+ * key for requests sharing that prefix (see {@link deriveStableConversationId}).
  */
 function conversationHeaders(
   shape: 'chat' | 'image',
   identity: WorkBuddyWireIdentity = {},
+  stableConversationId?: string,
 ): Record<string, string> {
   // CHAT sends UUIDv7 in the 32-hex form the official client uses (issue #132),
   // plus `X-Request-ID` mirroring the message id: the gateway echoes that value
   // as the SSE `id` and writes it into the usage page, so a hyphenated v4 id
-  // made one account's rows look like two different clients. Every value is
-  // still generated per request.
+  // made one account's rows look like two different clients. Per-request ids stay
+  // per-request; `X-Conversation-ID` alone can be pinned to `stableConversationId`.
   //
   // IMAGE keeps the hyphenated v4 it was measured with (2026-10-21: HTTP 200 at
   // both `copilot.tencent.com` and `www.workbuddy.cn`). #132's reporter measured
@@ -1672,7 +1880,8 @@ function conversationHeaders(
   const messageId = id()
   const conversationRequestId = id()
   return {
-    'X-Conversation-ID': id(),
+    // Stable only in the opt-in A/B mode; the default is a fresh id per request.
+    'X-Conversation-ID': stableConversationId ?? id(),
     'X-Conversation-Request-ID': conversationRequestId,
     // 根请求追踪：官方客户端把这一轮的根请求 id 单独再发一次（B 的 issue #35
     // 后台聚合就按这一族读）。值必须与 X-Conversation-Request-ID 相同——它是
@@ -1699,8 +1908,10 @@ function conversationHeaders(
  * Only the FORMAT is aligned, never the value's meaning: the timestamp prefix
  * is the moment this request was generated, which is exactly what a v7 id is
  * for. It is NOT a claim that these ids correlate with an official session —
- * the plugin still generates a fresh identity per request (see
- * {@link conversationHeaders}).
+ * by default the plugin still generates a fresh identity per request (see
+ * {@link conversationHeaders}); the opt-in stable mode pins only
+ * `X-Conversation-ID` to a prefix-derived affinity key built with
+ * {@link deriveStableConversationId}, never to a host session id.
  */
 export function uuidv7(nowMs = Date.now()): string {
   const bytes = randomBytes(16)
@@ -1712,6 +1923,149 @@ export function uuidv7(nowMs = Date.now()): string {
   bytes[6] = ((bytes[6] as number) & 0x0f) | 0x70
   bytes[8] = ((bytes[8] as number) & 0x3f) | 0x80
   return bytes.toString('hex')
+}
+
+/**
+ * Format the first 32 hex chars of a digest as a hyphenated, v4-SHAPED value:
+ * the version nibble and variant bits are overwritten so the string matches the
+ * RFC-4122 v4 layout. This is a shape claim only — the bytes come from a SHA-256
+ * digest, so this is NOT a random UUIDv4 and NOT an official session id.
+ */
+function formatAsUuidV4(hex: string): string {
+  const chars = hex.slice(0, 32).split('')
+  chars[12] = '4'
+  chars[16] = ['8', '9', 'a', 'b'][Number.parseInt(chars[16] as string, 16) % 4] as string
+  return `${chars.slice(0, 8).join('')}-${chars.slice(8, 12).join('')}-${chars.slice(12, 16).join('')}-${chars.slice(16, 20).join('')}-${chars.slice(20, 32).join('')}`
+}
+
+/** Version tag for the affinity-key encoding, so a future scheme change is explicit. */
+const STABLE_KEY_SCHEME = 'dsh-stable-conversation-id/v1'
+
+/** Canonical keys meaning "no usable content" — these must fall back to a fresh id. */
+const EMPTY_CANONICAL_KEYS = new Set(['null', '""', '[]', '{}'])
+
+/**
+ * A deterministic deep value for hashing: object keys sorted, array order kept,
+ * `undefined` (which JSON.stringify would otherwise drop) normalized to `null`.
+ * Returns a FRESH structure, so callers may mutate it without touching the body.
+ */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    const sorted: Record<string, unknown> = {}
+    for (const key of Object.keys(record).sort()) sorted[key] = canonicalize(record[key])
+    return sorted
+  }
+  return value === undefined ? null : value
+}
+
+/**
+ * Complete, canonical encoding of one message's `content` for the affinity key.
+ * Unlike {@link textOfContent} (prefix matching only, which drops non-text parts)
+ * this keeps EVERY part, so a pure-image first user and two bodies differing only
+ * in their image bytes are distinguished rather than silently ignored. The
+ * leading ACP tag on the first text part is stripped, since it carries a
+ * per-request message number. Operates on a clone from {@link canonicalize}, so
+ * the request body is never mutated.
+ */
+function canonicalContentKey(content: unknown, stripAcp: boolean): string {
+  const canonical = canonicalize(content)
+  const value = stripAcp ? stripLeadingAcpTag(canonical).value : canonical
+  return JSON.stringify(value)
+}
+
+/**
+ * Derive a request-prefix AFFINITY KEY and return it in `X-Conversation-ID` shape.
+ *
+ * ROUTE A / OPT-IN EXPERIMENT (`stableConversationId`, default off). This is a
+ * prefix-derived affinity key, not a host session id: the value hashes the model
+ * id, the first `system` message's FULL content and the FIRST REAL `user`
+ * message's FULL content (skipping the harness's injected context blocks via
+ * {@link injectedPrefixPattern}). Appended history, tool calls and assistant
+ * replies are deliberately NOT part of the key — they grow every turn.
+ *
+ * Known limits, documented in `docs/STABLE-KEY-SEMANTICS.md`: two independent
+ * sessions with an identical prefix SHARE this key; compression, first-message
+ * edits, model switches or session forks may change the key; the value only
+ * claims a v4-shaped layout, never equality with a native `sessionId`. No claim
+ * is made about the upstream's internal mechanism — cache-key partitioning vs
+ * routing affinity are indistinguishable from the client side.
+ *
+ * Encoding: the prefix fields are fed to SHA-256 as a JSON array, so an embedded
+ * U+0000 cannot make two distinct tuples collide; each message's FULL content is
+ * canonicalized (object keys sorted, non-text parts kept), so a pure-image first
+ * user and two bodies differing only in image bytes are handled explicitly. A
+ * body that is not parseable chat JSON, or lacks a usable model / system / first
+ * real user, yields `undefined` and the caller falls back to the fresh per-request
+ * id. No secret, account or machine value is read here.
+ */
+export function deriveStableConversationId(bodyJson: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(bodyJson)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const body = parsed as Record<string, unknown>
+  const model = typeof body['model'] === 'string' ? body['model'] as string : ''
+  const messages = body['messages']
+  if (model === '' || !Array.isArray(messages)) return undefined
+  let systemKey: string | undefined
+  let firstRealUserKey: string | undefined
+  const injected = injectedPrefixPattern()
+  for (const value of messages) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+    const message = value as Record<string, unknown>
+    const role = message['role']
+    if (role === 'system' && systemKey === undefined) systemKey = canonicalContentKey(message['content'], false)
+    if (role === 'user' && firstRealUserKey === undefined && !isInjectedUserMessage(message, injected)) {
+      firstRealUserKey = canonicalContentKey(message['content'], true)
+    }
+  }
+  if (systemKey === undefined || EMPTY_CANONICAL_KEYS.has(systemKey)) return undefined
+  if (firstRealUserKey === undefined || EMPTY_CANONICAL_KEYS.has(firstRealUserKey)) return undefined
+  // A JSON array is an unambiguous tuple encoding: an embedded U+0000 is escaped
+  // by JSON.stringify, so (a, b, c) and (a\0b, c) can never collide.
+  const tuple = JSON.stringify([STABLE_KEY_SCHEME, model, systemKey, firstRealUserKey])
+  const digest = createHash('sha256').update(tuple).digest('hex')
+  return formatAsUuidV4(digest)
+}
+
+/**
+ * Route B: version tag for mapping a HOST session id onto a v4-shaped
+ * conversation id. Deliberately different from {@link STABLE_KEY_SCHEME} so a
+ * session-derived id can never equal a prefix-derived (route A) id — the two
+ * routes must not silently share an upstream affinity bucket.
+ */
+const SESSION_CONVERSATION_KEY_SCHEME = 'dsh-session-conversation-id/v1'
+
+/**
+ * Map a host session id to a v4-SHAPED `X-Conversation-ID` (route B).
+ *
+ * The REAL session id never leaves this process: only this digest is put on the
+ * wire. The digest is domain-separated from route A and from any other hash use,
+ * so the same text cannot collide with a prefix-derived affinity key. The input
+ * is trimmed and length-capped (a defensive bound on a loopback-only header):
+ * an empty or over-long value yields `undefined`, which makes the caller fall
+ * back to the ordinary per-request id rather than send anything derived from
+ * malformed input.
+ *
+ * This is a stable, deterministic LOCAL mapping, NOT the host session id itself
+ * and NOT a claim that the upstream keys any cache by session. It makes no
+ * assertion about upstream internal mechanism (cache-key partitioning vs routing
+ * affinity are indistinguishable from here). See `docs/ROUTE-B-SESSION-ID.md`.
+ */
+export function conversationIdFromSessionId(sessionId: string): string | undefined {
+  const trimmed = sessionId.trim()
+  if (trimmed === '' || trimmed.length > 256) return undefined
+  const digest = createHash('sha256')
+    .update(SESSION_CONVERSATION_KEY_SCHEME)
+    .update('\0')
+    .update(trimmed)
+    .digest('hex')
+  return formatAsUuidV4(digest)
 }
 
 /**
@@ -1759,6 +2113,23 @@ export interface WorkBuddyWireIdentity {
    * are untouched either way.
    */
   usageIdentity?: boolean
+  /**
+   * 请求前缀亲和键 A/B 开关（`chatStream` 专用，默认关，路线 A）。
+   *
+   * 开启后 {@link deriveStableConversationId} 从请求体**不变前缀**派生一个
+   * v4 形状的 `X-Conversation-ID`；其余三件套仍是每请求现生成。默认关闭时
+   * 派生函数不运行、`chatHeaders` 收到 `undefined`，因此不进入稳定键分支。
+   *
+   * 这是**只改一个变量**的离线对照实验，见 `docs/STABLE-KEY-SEMANTICS.md`：
+   * 该值是从请求正文派生的亲和键，不是宿主 `sessionId`，不宣称会话隔离，也
+   * 不证明上游按会话分区或具备路由亲和等内部机制。相同前缀的独立会话会共享
+   * 同一个键，压缩 / 首问变化 / 模型切换都可能换键。客户端无法区分缓存键分区
+   * 与路由亲和，因此这里只做可观测的命中率对照，不做机制断言。
+   *
+   * 默认 `false` 是单独决策，不因任何实验成功自动改变；推广默认值需用户另行
+   * 确认。配置文件里的开关由使用者按 `onUpstreamUsage` 的命中率自行决定。
+   */
+  stableConversationId?: boolean
   /**
    * 出站头档位，缺省 {@link DEFAULT_WIRE_PROFILE}。
    *
@@ -1944,6 +2315,7 @@ async function resolveWireIdentity(identity: WorkBuddyWireIdentity): Promise<Wor
 function chatHeaders(
   credential: WorkBuddyCredential,
   identity: WorkBuddyWireIdentity = {},
+  stableConversationId?: string,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     ...commonHeaders(credential, identity),
@@ -1956,7 +2328,7 @@ function chatHeaders(
     ...credential.domain === '' ? { 'X-No-Department-Info': '1' } : { 'X-Domain': credential.domain },
     ...attributionHeaders(identity),
     ...deviceHeaders(credential, identity),
-    ...conversationHeaders('chat', identity),
+    ...conversationHeaders('chat', identity, stableConversationId),
   }
   return headers
 }
@@ -3371,6 +3743,11 @@ export function prepareChatBody(source: string, options?: PrepareChatBodyOptions
   rewriteChannelFingerprintPhrasesInBody(obj)
   neutralizeChannelFingerprints(obj)
   normalizeToolChoice(obj)
+  // AFTER normalizeToolChoice: a `tool_choice: 'none'` body has already had its
+  // `tools` deleted, and normalizing a schema that is about to be dropped is
+  // wasted work. Issue #253: the host's zod-built schemas carry draft-4 relics
+  // the CN gateway answers with 11129 / 11133.
+  normalizeToolSchemas(obj)
   dropRefusedReasoning(obj)
   return JSON.stringify(obj)
 }
@@ -3538,6 +3915,425 @@ function normalizeToolChoice(obj: Record<string, unknown>): void {
     return
   }
   delete obj['tool_choice']
+}
+
+/**
+ * Rewrite JSON Schema spellings the CN gateway REFUSES inside `tools[].function.parameters`
+ * (issue #253, business code 11129 / 11133).
+ *
+ * WHY THIS EXISTS. The host builds tool schemas with zod and ships whatever the
+ * library emits; `prepareChatBody` forwarded `tools` untouched. Four shapes
+ * measured on 2026-11-14 as refused by the upstream, each with the same body
+ * answering 200 once rewritten:
+ *
+ * | shape | refused as | rewritten to |
+ * | --- | --- | --- |
+ * | `items` as a TUPLE ARRAY (draft-4 tuple form) | 11129 (DeepSeek) / 11133 (GLM, Kimi, MiMo) | `prefixItems: [...]` + `items: {}` |
+ * | `exclusiveMinimum` / `exclusiveMaximum` as a BOOLEAN (draft-4) | 11129 | the numeric form, derived from the sibling `minimum` / `maximum` |
+ * | `required` as a STRING instead of an array | 11129 | one-element array |
+ * | `required` containing DUPLICATES | 11129 | de-duplicated |
+ * | an EXTERNAL `$ref` (`https://…`, `//host/…`) | 11129 | the reference object removed |
+ *
+ * WHAT IS DELIBERATELY NOT TOUCHED.
+ *
+ * - **Internal `$ref` (`#/…`) stays.** Measured: the recursive
+ *   `$defs`/`additionalProperties` schema of `stagehand_extract` — the shape
+ *   issue #253 originally blamed — answers 200 on every model tested, as does
+ *   the host's whole 75-tool catalog sent at once. Only the EXTERNAL form is
+ *   refused. Rewriting internal references would be a large, riskier change
+ *   bought with no measured evidence.
+ * - **The boolean `exclusiveMinimum` rewrite is only made when it is safe.** A
+ *   draft-4 boolean means "minimum is exclusive"; with no sibling bound there is
+ *   nothing to derive, so the key is dropped rather than guessed. Silently
+ *   turning `exclusiveMinimum: true` into `exclusiveMinimum: 0` would INVENT a
+ *   constraint — a wrong schema that the upstream accepts is worse than a
+ *   request that fails loudly.
+ * - **Nothing outside `tools` / `functions` is examined.** `tool_choice`,
+ *   messages, and every other body byte keep their existing treatment; a
+ *   session-title body or a plain conversation cannot be changed by this.
+ *
+ * Order matters only in that this runs AFTER {@link normalizeToolChoice}: a
+ * suppressed `tools` (from `tool_choice: 'none'`) is already gone, and
+ * normalizing an array that is about to be deleted would be wasted work.
+ */
+function normalizeToolSchemas(obj: Record<string, unknown>): void {
+  normalizeToolArray(obj['tools'])
+  // `functions` is the deprecated spelling of the same field; `normalizeToolChoice`
+  // treats the two interchangeably when suppressing, so this must too.
+  normalizeToolArray(obj['functions'])
+}
+
+/** Walk the entries of a `tools` / `functions` array, rewriting each schema. */
+function normalizeToolArray(value: unknown): void {
+  if (!Array.isArray(value)) return
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const tool = entry as Record<string, unknown>
+    // OpenAI chat-completions spells the schema as `function.parameters`; the
+    // deprecated `functions` entry keeps it at the top level. Both were measured
+    // to take the same rewrites.
+    const fn = tool['function']
+    if (typeof fn === 'object' && fn !== null && !Array.isArray(fn)) {
+      normalizeSchemaNode((fn as Record<string, unknown>)['parameters'])
+    }
+    if (tool['function'] === undefined) normalizeSchemaNode(tool['parameters'])
+  }
+}
+
+/**
+ * Recursively rewrite ONE schema node in place.
+ *
+ * Recursion is required, not decorative: every one of the measured refusals can
+ * appear at any depth (a tuple `items` inside `properties.a.items`, a bad
+ * `required` inside a nested object). The walk is depth-limited because the
+ * input is arbitrary JSON from a third party — a malformed or pathological
+ * document must not be able to hang a request.
+ */
+function normalizeSchemaNode(node: unknown, depth = 0): void {
+  if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+    // A boolean schema (`true` / `false`) is legal draft-2020-12 and was
+    // measured as ACCEPTED, so it is left exactly as it is.
+    return
+  }
+  if (depth > MAX_SCHEMA_DEPTH) return
+  const schema = node as Record<string, unknown>
+
+  // ORDER MATTERS. The draft-4 conversions run FIRST, because several of them
+  // consume values that the type repair below would otherwise delete for having
+  // the "wrong" type: a boolean `exclusiveMinimum` and a tuple `items` are both
+  // legal draft-4 spellings that must be TRANSLATED, not dropped. Running the
+  // repair first turned `items: []` into "no items at all" and silently lost the
+  // tuple tail — caught by the round-trip tests.
+  normalizeItems(schema)
+  normalizeExclusiveBound(schema, 'exclusiveMinimum', 'minimum')
+  normalizeExclusiveBound(schema, 'exclusiveMaximum', 'maximum')
+  normalizeRequired(schema)
+  dropExternalRef(schema)
+  normalizeMetaSchemaTypes(schema)
+
+  for (const key of SCHEMA_CHILD_MAPS) {
+    const child = schema[key]
+    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue
+    for (const nested of Object.values(child as Record<string, unknown>)) normalizeSchemaNode(nested, depth + 1)
+  }
+  for (const key of SCHEMA_CHILD_LISTS) {
+    const list = schema[key]
+    if (!Array.isArray(list)) continue
+    for (const nested of list) normalizeSchemaNode(nested, depth + 1)
+  }
+  // `additionalProperties` / `items` (when an object) / `not` / `contains` take a
+  // single schema, so they are walked directly rather than through a map.
+  for (const key of SCHEMA_CHILD_DEPENDENCIES) {
+    const child = schema[key]
+    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue
+    for (const nested of Object.values(child as Record<string, unknown>)) normalizeSchemaNode(nested, depth + 1)
+  }
+  for (const key of SCHEMA_CHILD_SINGLE) normalizeSchemaNode(schema[key], depth + 1)
+}
+
+/**
+ * Bound the recursion.
+ *
+ * The host's own schemas nest a handful of levels. 64 is far past anything real
+ * and still terminates on a hostile document; the value is a guard against a
+ * hang, not a format rule.
+ */
+const MAX_SCHEMA_DEPTH = 64
+
+/** Keywords whose value is a MAP of schemas (each value walked). */
+const SCHEMA_CHILD_MAPS: readonly string[] = ['properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions']
+
+/** Keywords whose value is a LIST of schemas (each entry walked). */
+const SCHEMA_CHILD_LISTS: readonly string[] = ['allOf', 'anyOf', 'oneOf', 'prefixItems']
+
+/** Keywords whose value is a SINGLE schema (walked directly). */
+const SCHEMA_CHILD_SINGLE: readonly string[] = ['items', 'additionalItems', 'additionalProperties', 'not', 'contains', 'if', 'then', 'else', 'propertyNames']
+
+/**
+ * Keywords whose value is a MAP whose values may be schemas, where only SOME of
+ * those values are schemas at all (issue #253, second report).
+ *
+ * `dependencies` is draft-4's spelling of two different 2020-12 keywords: an
+ * ARRAY value is `dependentRequired`, an OBJECT value is `dependentSchemas`.
+ * Its object values are therefore descended into like `dependentSchemas`, so a
+ * draft-4 leftover nested inside one is still rewritten.
+ *
+ * Measured raw: `dependencies` itself is ACCEPTED by the upstream, so nothing
+ * here is a refusal fix — it is traversal, so that the rewrites this module owns
+ * reach inside the keyword instead of stopping at it.
+ */
+const SCHEMA_CHILD_DEPENDENCIES: readonly string[] = ['dependencies']
+
+/**
+ * Repair keyword values whose TYPE the upstream will not take (issue #253).
+ *
+ * THE SECOND REPORT ON #253 WAS A DIFFERENT BUG. The first round migrated
+ * draft-4 SPELLINGS (tuple `items`, boolean exclusive bounds, string `required`,
+ * external `$ref`). The reporter then supplied three more draft-4 spellings
+ * (`type` arrays, `dependencies`, `additionalItems`) and a patch — but all three
+ * were measured ACCEPTED, raw, on `deepseek-v4.1-flash`, so migrating them fixes
+ * nothing. What was actually rejected, measured one keyword at a time against a
+ * raw body, is a class of TYPE errors in the definition itself: 36 of them, in
+ * every position. `title: 1`, `minimum: "0"`, `examples: "x"`, `pattern: 123`,
+ * `allOf: {}`, `additionalProperties: "x"`, `uniqueItems: "true"` — each answers
+ * `11129`, and each answers 200 once the value has the type the keyword takes.
+ *
+ * WHY REPAIR RATHER THAN REPORT. The upstream's own sentence names no keyword
+ * and no tool, and the definition often comes from a third-party bundle or MCP
+ * server the user did not write. Dropping the offending value is what keeps the
+ * tool USABLE: every keyword here is an annotation or a constraint, never
+ * structure — no `properties` map, no `required` list, no schema-valued keyword
+ * is touched — so removing a malformed one cannot change which arguments the
+ * tool accepts. It only stops the definition from being refused outright.
+ *
+ * THE ALTERNATIVE WAS CONSIDERED AND REJECTED: dropping the whole TOOL. It is
+ * simpler, but it silently removes a capability the user installed, and the
+ * model then invents calls to a tool that no longer exists.
+ *
+ * Only values that are WRONG are touched. A schema already carrying correct
+ * types leaves this function byte-identical, which keeps the prompt prefix
+ * stable for caching.
+ */
+function normalizeMetaSchemaTypes(schema: Record<string, unknown>): void {
+  // A STRING keyword given a non-string is dropped. `id` is deliberately absent:
+  // measured accepted as a number, and it is not 2020-12's spelling anyway.
+  for (const key of SCHEMA_STRING_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && typeof value !== 'string') delete schema[key]
+  }
+  // A NUMBER keyword given a non-number is dropped. Booleans are excluded too:
+  // `minimum: true` is as wrong as `minimum: "0"`.
+  for (const key of SCHEMA_NUMBER_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) delete schema[key]
+  }
+  // A BOOLEAN keyword given a non-boolean is dropped.
+  for (const key of SCHEMA_BOOLEAN_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && typeof value !== 'boolean') delete schema[key]
+  }
+  // A LIST keyword given a non-array, or an EMPTY array, is dropped.
+  //
+  // The empty case is measured, not defensive: `allOf: []`, `anyOf: []`,
+  // `oneOf: []` and `prefixItems: []` are each refused, while an absent keyword
+  // means exactly what an empty one was trying to say ("no constraint").
+  for (const key of SCHEMA_LIST_KEYWORDS) {
+    const value = schema[key]
+    if (value === undefined) continue
+    if (!Array.isArray(value) || value.length === 0) delete schema[key]
+  }
+  // A list of STRINGS given a non-array is dropped; an empty one is legal
+  // (`required: []` is accepted) so it is left alone.
+  for (const key of SCHEMA_STRING_LIST_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && !Array.isArray(value)) delete schema[key]
+  }
+  // A SCHEMA-valued keyword given something that is neither an object nor a
+  // boolean schema (`true` / `false` are legal 2020-12 and measured accepted)
+  // is dropped. Measured: `not: "x"`, `items: "x"`, `additionalProperties: "x"`
+  // and the other six all answer 11129 as sent.
+  for (const key of SCHEMA_CHILD_SINGLE) {
+    const value = schema[key]
+    if (value === undefined) continue
+    if (typeof value === 'boolean') continue
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) delete schema[key]
+  }
+  // `type` is the one keyword repaired rather than dropped. An unknown or
+  // malformed entry is removed from the union; a union left with a single member
+  // becomes that member, because `type: ["string"]` is accepted but needlessly
+  // odd; a union left with none goes, which leaves the unconstrained schema the
+  // same way an absent `type` would.
+  normalizeTypeKeyword(schema)
+}
+
+/**
+ * Repair `type`, keeping every member the upstream would have taken (issue #253).
+ *
+ * Measured: `type: ["string","null"]` is ACCEPTED as sent, and so is
+ * `dependencies`; only an unknown member (`type: "thing"`) or an empty array is
+ * refused. So this keeps valid members instead of rewriting the array into
+ * `oneOf`, which would be a much larger change to a schema the upstream already
+ * understands.
+ */
+function normalizeTypeKeyword(schema: Record<string, unknown>): void {
+  const type = schema['type']
+  if (type === undefined) return
+  const valid = (entry: unknown): entry is string => typeof entry === 'string' && JSON_SCHEMA_TYPES.has(entry)
+  if (typeof type === 'string') {
+    if (!valid(type)) delete schema['type']
+    return
+  }
+  if (!Array.isArray(type)) {
+    delete schema['type']
+    return
+  }
+  const kept = type.filter(valid)
+  if (kept.length === 0) {
+    // Measured: `type: []` is refused, and an absent `type` means the same
+    // unconstrained thing, so the keyword goes rather than becoming empty.
+    delete schema['type']
+    return
+  }
+  if (kept.length === type.length) return
+  schema['type'] = kept.length === 1 ? kept[0] : kept
+}
+
+/** The `type` values JSON Schema defines. */
+const JSON_SCHEMA_TYPES = new Set(['array', 'boolean', 'integer', 'null', 'number', 'object', 'string'])
+
+/** Keywords whose value must be a string. */
+const SCHEMA_STRING_KEYWORDS: readonly string[] = ['title', 'description', 'pattern', 'format', '$comment', 'contentMediaType', 'contentEncoding', '$id', '$schema', '$anchor', '$dynamicAnchor', '$dynamicRef']
+
+/** Keywords whose value must be a number. */
+const SCHEMA_NUMBER_KEYWORDS: readonly string[] = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties', 'minContains', 'maxContains']
+
+/** Keywords whose value must be a boolean. */
+const SCHEMA_BOOLEAN_KEYWORDS: readonly string[] = ['uniqueItems', 'readOnly', 'writeOnly', 'deprecated']
+
+/**
+ * Keywords whose value must be a NON-EMPTY array of schemas.
+ *
+ * Measured: an empty `allOf` / `anyOf` / `oneOf` / `prefixItems` is refused
+ * (`11129`), while an empty `required` / `enum` / `examples` is ACCEPTED. Only
+ * these four are repaired, so a legal empty `required: []` keeps its bytes —
+ * which also keeps 5.24.2's "empty required string becomes `[]`" behaviour
+ * intact instead of turning it into an absent keyword.
+ */
+const SCHEMA_LIST_KEYWORDS: readonly string[] = ['allOf', 'anyOf', 'oneOf', 'prefixItems']
+
+/**
+ * Keywords whose value must be an array, where an EMPTY array is legal.
+ *
+ * `enum` and `examples` are accepted empty and NOT accepted as a scalar;
+ * `required` is accepted empty. Split from {@link SCHEMA_LIST_KEYWORDS} because
+ * that one also drops empties, which is wrong for these.
+ */
+const SCHEMA_STRING_LIST_KEYWORDS: readonly string[] = ['required', 'enum', 'examples']
+
+/**
+ * Convert draft-4's tuple `items` into the 2020-12 spelling.
+ *
+ * A tuple `items` is a LIST; the modern spec splits it into `prefixItems` (the
+ * per-position schemas, same order) plus `items` (the schema for everything
+ * past the end). An explicit additionalItems boolean or schema remains the
+ * tail constraint, including an empty tuple. An unspecified tail remains open.
+ *
+ * Measured: `prefixItems` + `items: {}` answers 200 on `deepseek-v4.1-flash`,
+ * `deepseek-v4-pro`, `glm-5.3`, `kimi-k3.1-pro` and `mimo-v2.6-pro` — the five
+ * strictest models in the catalog — and on every model that accepted the tuple
+ * form already.
+ */
+function normalizeItems(schema: Record<string, unknown>): void {
+  const items = schema['items']
+  // Outside a tuple, additionalItems keeps its existing accepted spelling.
+  if (!Array.isArray(items)) return
+  if (items.length === 0) {
+    // An empty tuple has no positional schemas, and the upstream refuses an
+    // empty `prefixItems` array — so an empty ARRAY here must never be carried
+    // across. A caller-supplied NON-empty `prefixItems` is a different thing:
+    // that is a real positional declaration which this branch has no business
+    // deleting. Measured: `items: []` alongside a non-empty `prefixItems` is
+    // refused as sent, while the same `prefixItems` with the empty tuple dropped
+    // answers 200 — so the tuple goes and the caller's list stays.
+    const userPrefix = schema['prefixItems']
+    if (Array.isArray(userPrefix) && userPrefix.length > 0) schema['prefixItems'] = userPrefix
+    else delete schema['prefixItems']
+  } else if (schema['prefixItems'] === undefined) {
+    // A caller-supplied prefixItems remains the positional source.
+    schema['prefixItems'] = items
+  }
+  const tail = schema['additionalItems']
+  schema['items'] = typeof tail === 'boolean'
+    || (typeof tail === 'object' && tail !== null && !Array.isArray(tail)) ? tail : {}
+  delete schema['additionalItems']
+}
+
+/**
+ * Rewrite a draft-4 BOOLEAN exclusive bound into the numeric form.
+ *
+ * Draft-4: `{minimum: 0, exclusiveMinimum: true}` means "greater than 0".
+ * 2020-12: `{exclusiveMinimum: 0}` means the same. The value is therefore
+ * DERIVED from the sibling bound — and when that sibling is absent or not a
+ * finite number there is nothing to derive, so the key is dropped.
+ *
+ * Dropping is the safe direction: it WEAKENS a constraint the upstream already
+ * could not read, and every request that fails today fails on the shape, not on
+ * the constraint. Inventing `0` would attach a bound the caller never wrote.
+ */
+function normalizeExclusiveBound(
+  schema: Record<string, unknown>,
+  exclusiveKey: 'exclusiveMinimum' | 'exclusiveMaximum',
+  boundKey: 'minimum' | 'maximum',
+): void {
+  if (schema[exclusiveKey] !== true) {
+    // `false` is equally unreadable and equally empty of meaning (draft-4 used
+    // it to say "inclusive", which is already the default) — drop it too.
+    if (schema[exclusiveKey] === false) delete schema[exclusiveKey]
+    return
+  }
+  const bound = schema[boundKey]
+  if (typeof bound === 'number' && Number.isFinite(bound)) {
+    schema[exclusiveKey] = bound
+    delete schema[boundKey]
+    return
+  }
+  delete schema[exclusiveKey]
+}
+
+/**
+ * Force `required` into the de-duplicated string array the upstream accepts.
+ *
+ * A non-array `required` is not JSON Schema at all, so there is no "faithful"
+ * conversion for it: a string is read as one property name, and anything else
+ * (a number, `null`) carries no names and is dropped. Duplicates are removed
+ * because the upstream refuses them (measured) and they never meant anything:
+ * `required` is a set.
+ */
+function normalizeRequired(schema: Record<string, unknown>): void {
+  const required = schema['required']
+  if (required === undefined) return
+  if (typeof required === 'string') {
+    // An empty string names no property; keeping `['']` would ask the upstream
+    // to require a property with an empty name.
+    schema['required'] = required === '' ? [] : [required]
+    return
+  }
+  if (!Array.isArray(required)) {
+    delete schema['required']
+    return
+  }
+  const names: string[] = []
+  for (const entry of required) {
+    if (typeof entry !== 'string' || names.includes(entry)) continue
+    names.push(entry)
+  }
+  // Only replace when something actually changed, so a body that was already
+  // correct keeps its exact bytes (and therefore its prefix cache).
+  if (names.length === required.length) return
+  schema['required'] = names
+}
+
+/**
+ * Remove an EXTERNAL `$ref`, which the upstream refuses, while leaving internal
+ * ones alone.
+ *
+ * `#/…` is a reference into the same document and is accepted (measured on the
+ * recursive `$defs` shape of `stagehand_extract`, and on the host's whole
+ * catalog). Anything with a URI part is not resolvable by the upstream at all,
+ * so the pointer is deleted in place: the object degrades to "any value", which
+ * accepts more than the original said rather than rejecting a valid call.
+ *
+ * A sibling `description` / `title` / `default` is kept — deleting the whole
+ * object would throw away author documentation along with the reference.
+ */
+function dropExternalRef(schema: Record<string, unknown>): void {
+  const ref = schema['$ref']
+  if (typeof ref !== 'string' || ref === '') return
+  // A leading `#` is a same-document pointer. Everything else — absolute URLs,
+  // protocol-relative `//host/…`, and anything the upstream would have to
+  // resolve elsewhere — is an external reference.
+  if (ref.startsWith('#')) return
+  delete schema['$ref']
 }
 
 /**
@@ -3963,6 +4759,74 @@ export function selectCliModels(
 }
 
 /**
+ * Merge two rosters by model id, keeping the PRIMARY entry for every id both
+ * documents publish.
+ *
+ * Exists because the global `/v3/config` answers a different roster per client
+ * channel and NEITHER channel is a superset of the other — measured on a real
+ * global account 2026-11-06:
+ *
+ *   - desktop-only: `max-model`, `hy4free`, `hy4std`
+ *   - CLI-only:     `fast-model`, `balanced-model`, `primary-model`,
+ *                   `deepseek-v4.1-flash`, `hy4-preview`, `gpt-5.5`, `gpt-5.4`,
+ *                   `glm-5.2`
+ *   - common (20):  `deepseek-v4.1-flash-sg` is priced differently per channel
+ *                   (desktop `x0.11`, CLI `x0.03`); the other 18 agree.
+ *
+ * The caller passes the CLI roster as PRIMARY because the plugin chats as the
+ * CLI agent, so the CLI document is the one whose prices are actually settled
+ * when a request is made. Rows only the app document carries are appended, so
+ * the desktop-only `hy4free`/`hy4std` keep working — both answer HTTP 200 over
+ * the CLI chat channel.
+ *
+ * `max-model` is appended too even though the provider rejects it for personal
+ * accounts (`11133`): that veto belongs to the upstream at request time, and
+ * hiding a row the user can see in the app is the defect this merge fixes.
+ */
+export function mergeModelRosters(
+  primary: readonly WorkBuddyUpstreamModel[],
+  secondary: readonly WorkBuddyUpstreamModel[],
+): WorkBuddyUpstreamModel[] {
+  const byId = new Map<string, WorkBuddyUpstreamModel>()
+  for (const model of primary) byId.set(model.id, model)
+  const merged = [...primary]
+  for (const model of secondary) {
+    const existing = byId.get(model.id)
+    if (existing === undefined) {
+      byId.set(model.id, model)
+      merged.push(model)
+      continue
+    }
+    /**
+     * THE ID COLLIDED — and a plain id-dedup here silently deleted badges.
+     *
+     * `attachPromos` hangs a promotion on the MODEL OBJECT, so for a row both
+     * documents publish, "which one survived" decides "does this row have a
+     * badge". The two global documents are read through DIFFERENT client
+     * channels: the app channel publishes `modelPromotions` / `modelTiers`, the
+     * CLI channel publishes NEITHER (see the `fetchModels` docblock — reading
+     * `/v3/config` as the CLI channel is the documented cause of an
+     * entirely badge-less card). The caller passes the CLI roster as PRIMARY
+     * because its PRICES are the settled ones, so keeping the primary row —
+     * correct for prices — was also throwing away every badge the app document
+     * carried for those 20 shared ids.
+     *
+     * So: keep the primary's fields (prices stay the CLI's) and graft on the
+     * secondary's promotions when the primary has none. Merging is not
+     * "pick a winner for the whole row"; these two facts are independent.
+     */
+    if ((existing.promos === undefined || existing.promos.length === 0)
+      && model.promos !== undefined && model.promos.length > 0) {
+      const index = merged.indexOf(existing)
+      const grafted = { ...existing, promos: model.promos }
+      if (index !== -1) merged[index] = grafted
+      byId.set(model.id, grafted)
+    }
+  }
+  return merged
+}
+
+/**
  * The roster plus the promotion badges the SAME document carries.
  *
  * `data.modelPromotions` and `data.modelTiers` sit beside `data.models` in
@@ -4058,6 +4922,14 @@ export class WorkBuddyUpstreamClient {
   private readonly deviceProfiles: WorkBuddyDeviceProfileLookup | undefined
   /** 真实值档的 token 源（本机安装的桌面端 SDK）；未接线时为 undefined。 */
   private readonly realDevice: TuringTokenSource | undefined
+  /**
+   * CN 网关 base（issue #220）。空 = 用内置常量，即 #220 之前的行为逐字节不变。
+   *
+   * 只影响 CN 区域：国际版仍然跟随凭据自己的域（`workbuddy.ai` /
+   * `codebuddy.ai`），因为国际 token 跨品牌互不通用，那里没有"换一个同构主机"
+   * 这回事。返回值必须已由 `resolveCnGateway` 的允许清单校验过，这个类不重新校验。
+   */
+  private readonly cnBaseOf: () => string
 
   constructor(
     private readonly onFallback?: (message: string) => void,
@@ -4071,8 +4943,18 @@ export class WorkBuddyUpstreamClient {
       deviceProfiles?: WorkBuddyDeviceProfileLookup
       /** 真实值档的 token 源（`src/turing-sdk.ts`）。 */
       realDevice?: TuringTokenSource
+      /**
+       * CN 网关 base 覆盖（issue #220）的**读取器**，不是值。
+       *
+       * 为什么是函数：`regions` 是 volatile 字段，用户改完不必重启插件。若这里收
+       * 一个字符串，改设置在进程生命周期内不会生效——用户会认为「填了没反应」，
+       * 而这恰好是本设置唯一的用途。每次请求现问一次，与 `regionEnabled` 读活值
+       * 同一条规则。返回空串表示用内置网关。
+       */
+      cnBase?: () => string
     } = {},
   ) {
+    this.cnBaseOf = options.cnBase === undefined ? () => '' : options.cnBase
     this.baseIdentity = resolveWireIdentity(identity)
     this.deviceProfiles = options.deviceProfiles
     this.realDevice = options.realDevice
@@ -4146,6 +5028,13 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     bodyJson: string,
     signal?: AbortSignal,
+    /**
+     * Route B (opt-in): the loopback-only session id the shim read from the
+     * adapter-stamped affinity header, ALREADY mapped to a v4-shaped digest by
+     * the caller. When present it takes precedence over the route-A prefix key.
+     * Purely additive: existing three-argument callers are byte-identical.
+     */
+    sessionConversationId?: string,
   ): Promise<WorkBuddyChatResult> {
     let response: Response
     // Deliberately NO ceiling of our own here, unlike `probeChat`.
@@ -4165,14 +5054,27 @@ export class WorkBuddyUpstreamClient {
       // 身份先算，再判是否已被取消。顺序反过来的话，取消发生在 `await` 期间的
       // 那次请求仍会被发出去（只是带着一个已 abort 的 signal），白打一次上游、
       // 白起一个 SDK 子进程——而调用方早已挂断。
+      const identity = await this.wireIdentity(credential)
+      // 请求前缀亲和键 A/B（路线 A，默认关）：开关缺席时派生函数不运行，
+      // chatHeaders 收到 undefined，不进入稳定键分支。开启时从请求体不变前缀
+      // 派生一个 v4 形状的 X-Conversation-ID；该值是前缀亲和键，不是宿主会话
+      // 标识，也不对上游内部机制作断言（见 docs/STABLE-KEY-SEMANTICS.md）。
+      // 路线 B（默认关）：调用方（shim）传入已做过域隔离摘要的会话亲和键时
+      // 优先采用，路线 A 的派生不再运行；两路都关或 B 值缺席时行为与从前
+      // 完全一致（见 docs/ROUTE-B-SESSION-ID.md）。
+      const stableId = sessionConversationId !== undefined && sessionConversationId !== ''
+        ? sessionConversationId
+        : identity.stableConversationId === true
+          ? deriveStableConversationId(bodyJson)
+          : undefined
       const headers = {
-        ...chatHeaders(credential, await this.wireIdentity(credential)),
+        ...chatHeaders(credential, identity, stableId),
         'Authorization': `Bearer ${credential.accessToken}`,
       }
       if (signal?.aborted === true) {
         return { ok: false, status: 0, kind: 'server', message: 'cancelled before send' }
       }
-      response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
+      response = await fetch(`${chatBase(credential, this.cnBaseOf())}/v2/chat/completions`, {
         method: 'POST',
         headers,
         body: bodyJson,
@@ -4258,7 +5160,7 @@ export class WorkBuddyUpstreamClient {
       ceiling.abort(new Error(`no response within ${PROBE_TIMEOUT_MS}ms`))
     }, PROBE_TIMEOUT_MS)
     try {
-      response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
+      response = await fetch(`${chatBase(credential, this.cnBaseOf())}/v2/chat/completions`, {
         method: 'POST',
         headers,
         body: bodyJson,
@@ -4279,7 +5181,7 @@ export class WorkBuddyUpstreamClient {
 
   /** POST the token-refresh endpoint; the caller merges the outcome. */
   async refreshToken(credential: WorkBuddyCredential): Promise<WorkBuddyRefreshOutcome> {
-    const response = await fetch(`${chatBase(credential)}/v2/plugin/auth/token/refresh`, {
+    const response = await fetch(`${chatBase(credential, this.cnBaseOf())}/v2/plugin/auth/token/refresh`, {
       method: 'POST',
       headers: refreshHeaders(credential),
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
@@ -4334,33 +5236,75 @@ export class WorkBuddyUpstreamClient {
     const timeout = signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS)
     const global = regionOf(credential.domain) === 'global'
     if (global) {
-      const response = await fetch(`${globalBase(credential.domain)}${GLOBAL_CONFIG_PATH}`, {
-        headers: {
-          'Authorization': `Bearer ${credential.accessToken}`,
-          'Accept': 'application/json',
-          ...credential.uid === '' ? {} : { 'X-User-Id': credential.uid },
-          ...credential.domain === '' ? {} : { 'X-Domain': credential.domain },
-          // 这一处**刻意不统一**。`/v3/config` 不是"客户端在替用户做事"，而是
-          // 读一份产品配置：它的字节是 2026-10-21 逐条实测过的（UA 选通道，
-          // 其余头固定），而 P0.5 的收益是在 chat 上量的。给一次元数据读加上
-          // 归属头，只会多几个能被比对的落点，换不来任何东西——与
-          // `fetchModelBusy`（`:4188` 起）同一条规则。
-          'X-Product': 'SaaS',
-          'X-Requested-With': 'XMLHttpRequest',
-          'Connection': 'close',
-          'User-Agent': PRODUCT_UA,
-        },
-        signal: timeout,
-      })
-      const envelope = await readEnvelope(response)
-      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
-      const data = typeof envelope.data === 'object' && envelope.data !== null
-        ? envelope.data as Record<string, unknown>
-        : {}
-      return withPromos(selectCliModels(data['models'], data['agents'], keepModelIds), data)
+      /**
+       * Read the global product configuration ONCE per client channel, then
+       * merge. Both reads are the same endpoint and differ ONLY in
+       * `User-Agent`, which is the header that selects the channel; both are
+       * read-only GETs that spend no credits.
+       *
+       * Neither document is a superset of the other (see
+       * {@link mergeModelRosters}), so reading one of them is what left the
+       * CLI's own free `deepseek-v4.1-flash` row invisible while it was
+       * perfectly usable through this plugin's chat path.
+       */
+      const readChannel = async (userAgent: string): Promise<readonly WorkBuddyUpstreamModel[]> => {
+        const response = await fetch(`${globalBase(credential.domain)}${GLOBAL_CONFIG_PATH}`, {
+          headers: {
+            'Authorization': `Bearer ${credential.accessToken}`,
+            'Accept': 'application/json',
+            ...credential.uid === '' ? {} : { 'X-User-Id': credential.uid },
+            ...credential.domain === '' ? {} : { 'X-Domain': credential.domain },
+            // 这一处**刻意不统一**。`/v3/config` 不是"客户端在替用户做事"，而是
+            // 读一份产品配置：它的字节是逐条实测过的（UA 选通道，
+            // 其余头固定），而 P0.5 的收益是在 chat 上量的。给一次元数据读加上
+            // 归属头，只会多几个能被比对的落点，换不来任何东西——与
+            // `fetchModelBusy` 同一条规则。
+            'X-Product': 'SaaS',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Connection': 'close',
+            'User-Agent': userAgent,
+          },
+          signal: timeout,
+        })
+        const envelope = await readEnvelope(response)
+        if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+        const data = typeof envelope.data === 'object' && envelope.data !== null
+          ? envelope.data as Record<string, unknown>
+          : {}
+        return withPromos(selectCliModels(data['models'], data['agents'], keepModelIds), data)
+      }
+      /**
+       * Fail-soft in ONE direction only. If the CLI read fails the app document
+       * alone is still a usable roster, so fall back to it rather than
+       * disarming the provider. If the APP read fails the CLI roster is already
+       * a complete answer and is returned as-is — reported through
+       * `onFallback` rather than swallowed, because the desktop-only rows then
+       * disappear from the picker and that is worth a log line.
+       */
+      let cliRoster: readonly WorkBuddyUpstreamModel[]
+      try {
+        cliRoster = await readChannel(CATALOG_CLI_UA)
+      } catch (error: unknown) {
+        this.onFallback?.(
+          `global CLI catalog ${GLOBAL_CONFIG_PATH} failed; using the app document only: `
+          + (error instanceof Error ? error.message : String(error)),
+        )
+        return await readChannel(APP_CHANNEL_UA)
+      }
+      let appRoster: readonly WorkBuddyUpstreamModel[]
+      try {
+        appRoster = await readChannel(APP_CHANNEL_UA)
+      } catch (error: unknown) {
+        this.onFallback?.(
+          `global app catalog ${GLOBAL_CONFIG_PATH} failed; using the CLI document only: `
+          + (error instanceof Error ? error.message : String(error)),
+        )
+        return cliRoster
+      }
+      return mergeModelRosters(cliRoster, appRoster)
     }
     const readCatalog = async (path: string): Promise<readonly WorkBuddyUpstreamModel[]> => {
-      const response = await fetch(`${chatBase(credential)}${path}`, {
+      const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${path}`, {
         headers: {
           'Authorization': `Bearer ${credential.accessToken}`,
           'Accept': 'application/json',
@@ -4410,7 +5354,7 @@ export class WorkBuddyUpstreamClient {
   ): Promise<Map<string, WorkBuddyBusyLevel>> {
     const levels = new Map<string, WorkBuddyBusyLevel>()
     for (const batch of batchModelIds(modelIds)) {
-      const response = await fetch(`${chatBase(credential)}${MODEL_BUSY_PATH}`, {
+      const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${MODEL_BUSY_PATH}`, {
         method: 'POST',
         headers: {
           // 元数据读，**保持 5.16.0**：`legacyCommonHeaders` 而不是
@@ -4458,14 +5402,26 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     signal?: AbortSignal,
   ): Promise<readonly WorkBuddyMediaModel[]> {
+    /**
+     * The media roster is read from the APP document, so it must use that
+     * document's own channel per region.
+     *
+     * This was a single constant, and the global read silently lost
+     * `hy-image-3.5` as a result: on the global gateway {@link PRODUCT_UA}
+     * answers the 39-model third document, which carries `kling-video-v3` but
+     * NOT the image model — so the image tool reported "this gateway publishes
+     * no image model" for an account whose app offers one. CN keeps
+     * {@link PRODUCT_UA} untouched; there it is the correct app channel.
+     */
+    const mediaChannelUA = regionOf(credential.domain) === 'global' ? APP_CHANNEL_UA : PRODUCT_UA
     const readMedia = async (path: string): Promise<readonly WorkBuddyMediaModel[]> => {
-      const response = await fetch(`${chatBase(credential)}${path}`, {
+      const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${path}`, {
         headers: {
           'Authorization': `Bearer ${credential.accessToken}`,
           'Accept': 'application/json',
           'Origin': originReferer(credential),
           'Referer': `${originReferer(credential)}/`,
-          'User-Agent': PRODUCT_UA,
+          'User-Agent': mediaChannelUA,
         },
         signal: signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS),
       })
@@ -4512,7 +5468,7 @@ export class WorkBuddyUpstreamClient {
     request: { readonly model: string; readonly prompt: string; readonly size?: string },
     signal?: AbortSignal,
   ): Promise<WorkBuddyImageOutcome> {
-    const response = await fetch(`${chatBase(credential)}${IMAGE_GENERATIONS_PATH}`, {
+    const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${IMAGE_GENERATIONS_PATH}`, {
       method: 'POST',
       headers: imageHeaders(credential, await this.wireIdentity(credential)),
       body: JSON.stringify(buildImageBody(request)),
@@ -4562,7 +5518,7 @@ export class WorkBuddyUpstreamClient {
         'INVALID_ARGS',
       )
     }
-    const response = await fetch(`${chatBase(credential)}${IMAGE_EDITS_PATH}`, {
+    const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${IMAGE_EDITS_PATH}`, {
       method: 'POST',
       headers: imageHeaders(credential, await this.wireIdentity(credential)),
       body: JSON.stringify(buildEditBody(request)),
@@ -4624,7 +5580,7 @@ export class WorkBuddyUpstreamClient {
       },
       isImageToVideo,
     )
-    const response = await fetch(`${chatBase(credential)}${VIDEO_GENERATIONS_PATH}`, {
+    const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${VIDEO_GENERATIONS_PATH}`, {
       method: 'POST',
       headers: imageHeaders(credential, await this.wireIdentity(credential)),
       body: JSON.stringify(body),
@@ -4678,7 +5634,7 @@ export class WorkBuddyUpstreamClient {
       }
       let payload: unknown
       try {
-        const response = await fetch(`${chatBase(credential)}${VIDEO_TASKS_PATH}`, {
+        const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${VIDEO_TASKS_PATH}`, {
           method: 'POST',
           headers: imageHeaders(credential, await this.wireIdentity(credential)),
           body: JSON.stringify({ task_id: taskId }),
@@ -4772,7 +5728,7 @@ export class WorkBuddyUpstreamClient {
 
   /** Query today's check-in status without changing account state. */
   async fetchCheckinStatus(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinStatus> {
-    const response = await fetch(`${billingBase(credential)}/v2/billing/meter/checkin-activity-status`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}/v2/billing/meter/checkin-activity-status`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: '{}',
@@ -4841,7 +5797,7 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     path: string,
   ): Promise<WorkBuddyBenefit> {
-    const response = await fetch(`${billingBase(credential)}${path}`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}${path}`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: '{}',
@@ -4892,7 +5848,7 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     kind: WorkBuddyBenefit['kind'],
   ): Promise<void> {
-    const response = await fetch(`${billingBase(credential)}${BENEFIT_CLAIM_PATHS[kind]}`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}${BENEFIT_CLAIM_PATHS[kind]}`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: '{}',
@@ -4904,7 +5860,7 @@ export class WorkBuddyUpstreamClient {
 
   /** Claim today's check-in reward. The browser route guards this mutation. */
   async claimDailyCheckin(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinClaim> {
-    const response = await fetch(`${billingBase(credential)}/v2/billing/meter/daily-checkin`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}/v2/billing/meter/daily-checkin`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: '{}',
@@ -4944,7 +5900,7 @@ export class WorkBuddyUpstreamClient {
    *          reporting zero).
    */
   private async fetchEnterpriseCredits(credential: WorkBuddyCredential): Promise<WorkBuddyCredits | undefined> {
-    const response = await fetch(`${billingBase(credential)}/billing/meter/get-enterprise-user-usage`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}/billing/meter/get-enterprise-user-usage`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: JSON.stringify({}),
@@ -5027,7 +5983,7 @@ export class WorkBuddyUpstreamClient {
       date.getMinutes().toString().padStart(2, '0'),
       date.getSeconds().toString().padStart(2, '0'),
     ].join(':')
-    const response = await fetch(`${billingBase(credential)}/v2/billing/meter/get-user-resource`, {
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}/v2/billing/meter/get-user-resource`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.wireIdentity(credential)),
       body: JSON.stringify({

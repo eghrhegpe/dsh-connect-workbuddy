@@ -21,7 +21,7 @@
 ### 1. 确认代码、测试与版权
 
 ```bash
-cd /Users/dmh2002/DshProject/dsh-connect-workbuddy
+cd /Users/<you>/DshProject/dsh-connect-workbuddy
 pnpm run check        # typecheck + test + build，应全部通过
 grep -F "Copyright (c) 2026 LaoDing" LICENSE
 ```
@@ -81,6 +81,15 @@ grep -n "## Platform support" README.en.md
 # 所有 dsh-* peer 必须是同一条范围，且上界带 -0（DSH 至今只发预发布）
 grep -c '">=0.1.7-rc.1 <0.3.0-0"' package.json
 
+# devDeps 的 dsh-* 范围同样必须一致（tests/dsh-line.spec.ts 的 equality 断言）
+grep -c '"@deepseek-ai/dsh[a-z-]*": ">=0.1.7-rc.1 <0.3.0-0"' package.json
+
+# overrides 必须整块指向本次复核过的那条宿主线，且不含任何别的版本串
+# 输出应是「条数 + 唯一版本号」，且版本号只有一条（例如 `25 0.2.2-rc.3`）。
+# 注意不要用 `awk '{print $3}'`：这些行只有两个字段，$3 恒为空 —— 那样这条
+# 「不得跳过」的检查会永远静默通过，恰好漏掉它本该抓的「混入别的版本串」。
+grep -E "'@deepseek-ai/dsh-[a-z-]+':" pnpm-workspace.yaml | sed -E "s/.*': *//" | sort | uniq -c
+
 # 宿主线是否已经前进？有 0.3.x 的 tag 就说明该复核上界了
 git -C ../deepseek-harness tag -l 'dsh-v0.3.*'
 ```
@@ -88,10 +97,43 @@ git -C ../deepseek-harness tag -l 'dsh-v0.3.*'
 核对清单：
 
 - [ ] `package.json` 里全部 `dsh-*` peer 范围完全一致（`tests/dsh-line.spec.ts` 会强制这一点）
+- [ ] `devDependencies` 的 `dsh-*` 与 `peerDependencies` **逐条相等**（同一个用例会强制这一点）
+- [ ] `pnpm-workspace.yaml` 的 `overrides` 整块指向同一条宿主线，**没有逐包挑版本**残留
 - [ ] 上界仍是 `<0.3.0-0`；若 DSH 已进入 0.3.x 线，先在真机或 tag 上复核再决定是否放宽，**不要只改数字**
 - [ ] 上界带 `-0` 后缀（写成 `<0.3.0` 等于不挡：DSH 至今全部 tag 都是预发布，围栏会静默失效）
 - [ ] 两条 README 的「受支持的宿主范围」表与 `package.json` 三者一致
 - [ ] 若本次放宽了上界，已在 `CHANGELOG.md` 说明**依据**（哪些包、如何复核），而不是只写「支持新版本」
+- [ ] **pi-ai 与宿主同批升级**：`dsh-llm-pi-ai` 的 `@earendil-works/pi-ai` 依赖是精确下限（0.2.2-rc.3 为 `^1.3.0`），把 pi-ai 单独留在旧代会因 `providers/all` 缺导出而**启动失败**，不是类型问题
+- [ ] **overrides 里每一条都真的能解析**：`pnpm why <pkg>` 无输出、且 lockfile 里也没有它，说明这条 override
+      指向的版本**从未被任何包依赖**（`dsh-invariants` 就这样挂了一年多，而它锁的版本在 npm 上根本不存在）。
+      逐条查：有依赖的必须能解析，没依赖的直接删，别让它继续在清单里声称一份不存在的依赖
+- [ ] CI 的 pi-ai 矩阵至少覆盖**两种「异模型思考」处置方式**（≤1.2 摊平成正文、≥1.3 直接丢弃），否则其中一半行为的回归无人看守
+
+### 2.7 隐私核对（**不得跳过**，规则见 [`docs/PRIVACY.md`](docs/PRIVACY.md)）
+
+**为什么这一步在发布流程里而不是在「写完文档自己看一眼」里**：这类内容一旦推上去就收不回来——
+仓库是公开的，`CHANGELOG.md` 还随 npm 包分发，而 npm 的旧 tarball 永久可下载。更要命的是
+**没有任何自动检查会因此报警**：它不影响构建、不影响测试、不影响 `npm pack`。
+习惯记不住的事，只能靠流程。
+
+```bash
+node scripts/check-pii.mjs          # 退出码非 0 就不许发布
+```
+
+核对清单：
+
+- [ ] `node scripts/check-pii.mjs` 退出码为 0（发布包 + 全仓库文本 + 图片元数据三段都干净）
+- [ ] 本次**新增或修改**的截图，已按 [`docs/PRIVACY.md`](docs/PRIVACY.md) §3 复核：实心块覆盖（不用马赛克 / 模糊 / 半透明）、四条画布边缘无残留半截字
+- [ ] 截图 `alt` 文案与图里**实际**有无账号信息一致（写着「无账号信息」就必须真的没有）
+- [ ] 本次新增的文档 / issue 回复草稿里，手机号、邮箱、uin、真实昵称、本机路径一律是占位形式
+- [ ] 若本次**修复**了历史泄露，`CHANGELOG.md` 已如实写明修了什么，但**不指向具体文件与行号**——
+      按规则修掉即可，不要把「去哪儿翻旧版本」写进会随包发布的文档里
+
+> **自动扫描只挡它认识的模式。** 本次新增了一类从未出现过的内容（第一次贴开发者工具截图、第一次贴真机日志、
+> 第一次引入带元数据的图片）时，**必须人工再看一遍**，并把新规律补进 `scripts/check-pii.mjs` 的规则表。
+>
+> **不要把复盘写进随包发布的文件。** 说明「漏了什么类型」是必要的，「点名哪个文件的第几行」不是——
+> 后者等于告诉读者去哪儿翻旧版本。仓库内的复盘写在这里或 issue 里即可。
 
 ### 3. 更新版本号
 
@@ -125,11 +167,29 @@ npm publish
 
 > ⚠️ **`npm publish` 成功退出（exit 0）不等于版本已上线。** 本账号/包现在会走 npm 的**暂存发布（staged publishing）**：此时 registry 返回 **`202 Accepted`**，npm 把它当成功（打印 `info ok`、退出码 0），但版本只是进了**暂存区**，**公开的 packument 里看不到**，用户也装不到。
 >
-> **判据**：`npm publish` 只报 `PUT 202` / `info ok`（**没有** `+ dsh-connect-workbuddy@X.Y.Z` 那一行），且第 8 步直连核验里 `latest` 仍是旧版本 —— 那就是**待批准**，不是失败。
+> **判据只有一个：第 8 步的直连核验。** `+ dsh-connect-workbuddy@X.Y.Z` 那一行**不能**用来区分「已上线 / 待批准」——5.24.8 实测 `PUT 202` 与 `+` 行**同时出现**，约 4.5 分钟后版本才出现在 packument 上（自动放行，无人点 Approve；npm 的 notice「being processed and may take a few minutes」说的就是这段）。反过来，`PUT 201` + `+` 行也不保证瞬时可见。**看水位**：`time.modified` 前进到本次发布时间、`time['X.Y.Z']` 存在、版本级文档 200 —— 三者齐了才算上线。
 >
-> **必须再由维护者用 2FA 批准**：到 npmjs.com 的 **Staged Packages** 标签页点 **Approve**；或在 npm CLI **≥ 11.15.0** 下用 `npm stage approve <stage-id>`（本机 npm 若是 11.12.x，`npm stage` 会报 `Unknown command`——那是 CLI 太旧，不是命令不存在）。详见[常见问题](#常见问题)。
+> **批准方式**：若直连核验迟迟不过（>10 分钟），到 npmjs.com 的 **Staged Packages** 标签页点 **Approve**；或在 npm CLI **≥ 11.15.0** 下用 `npm stage approve <stage-id>`（本机 npm 若是 11.12.x，`npm stage` 会报 `Unknown command`——那是 CLI 太旧，不是命令不存在）。详见[常见问题](#常见问题)。
+>
+> **还有一段「元数据已可见、tarball 仍 404」的窗口**（5.24.8 实测约 1–2 分钟）：registry 的 packument 与 tarball 的 CDN 边缘复制分开生效。此时**不要**判失败、更不要重发——几分钟后重下即可。
 
-**打包内容**：`package.json` 的 `files` 字段已限定只发布 `lib/`、`docs/assets/` 产品截图、`screenshots.json`、`cordis.patch.yml`、`README.md`、`README.en.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`、`LICENSE`，`tests/` 和 `node_modules/` 不会进入发布包。
+**打包内容**：以 `package.json` 的 `files` 字段为**唯一权威**（`npm pack --dry-run` 的清单即由它推得）。
+当前它包含 `lib/`、`native/`、`icons/`、`locale/`、`docs/assets/` 产品截图、`docs/PRIVACY.md`、
+**`docs/STABLE-KEY-SEMANTICS.md`**、`docs/WINDOWS.md`、`README.md`、`README.en.md`、`CHANGELOG.md`、
+`THIRD_PARTY_NOTICES.md`、`screenshots.json`、`cordis.patch.yml`、`LICENSE`；`tests/`、`scripts/`、
+`evidence/`、`docs/audit/` 与其余 `docs/*.md` 不会进入发布包。**本文件不再维护第二份清单**——5.24.7
+那次「设置文案指向一个不随包的文件」正是「两处各抄一遍、改一处忘改另一处」的产物，改动白名单时只需
+改 `package.json`，随包面由 `tests/privacy-gate.spec.ts` 与 `npm pack --dry-run` 把关。
+
+> **`docs/PRIVACY.md` 是有意随包发布的**：它是给下游使用者的承诺（本插件不收集、不外传什么），
+> 只写在仓库里对内约束、对外不公示，等于把承诺藏起来。
+>
+> **`docs/STABLE-KEY-SEMANTICS.md` 同理，但它是被文案「点名」才必须随包**：设置界面里
+> `stableConversationId` 的说明写着「详见 `docs/STABLE-KEY-SEMANTICS.md`」，而这段文案是该实验开关
+> 在用户侧唯一的说明入口（README 不含它）。文案指向包外文件 = 让用户扑空。**判据**：凡是会渲染进
+> 用户界面的文字（schema `.description()`）提到的 `docs/*.md`，必须在白名单内；这条由
+> `tests/privacy-gate.spec.ts` 动态扫描钉死，新增此类指针却忘了加白名单，测试即红。反之，仅出现在
+> `lib/*.js` 的 JSDoc 注释里的 `docs/*.md` 引用是开发者面包屑（用户不会去翻编译产物），不进包。
 
 **发布前检查**（可选但推荐）：
 
@@ -235,12 +295,13 @@ gh release view vX.Y.Z --json name,tagName,isDraft,isPrerelease,assets
   - `You cannot publish over the previously published versions: X.Y.Z` —— 这才是**已经发布成功**。此时第 8 步的直连核验会显示 `latest: X.Y.Z`，tarball 也能下载。
 
   有一条很实用的判据：**报错从「staged」变成「previously published」，说明中间那次其实已经成功落地**。v3.0.0 发布时就是这样——先看到 staged 的 409，再看到 published 的 409，而 registry 上的发布时间戳正好落在两次尝试之间（即另有一次发布在窗口内完成）。因此**任何时刻都以第 8 步的直连核验为准**，不要凭 `npm publish` 的退出码或某一次报文下结论；两次发布若来自不同的人/会话，只要比对 tarball 的 shasum 一致，就说明发的是同一个构建，没有版本分叉。
-- **`npm publish` 明明成功了（exit 0 / `info ok`），registry 上却查不到新版本**：本账号/包会走 npm 的**暂存发布（staged publishing）**——registry 返回 **`202 Accepted`**，npm 视之为成功，但版本只进了**暂存区**，**未公开**：packument 里没有它、`latest` 不变、用户装不到。别把它当成「发布失败」去重试，更**不要**改版本号重发（那只会再多一个待批准的暂存版本）。
-  - **怎么认出来**：`npm publish` 的输出里**没有** `+ dsh-connect-workbuddy@X.Y.Z` 那一行（只有 `PUT 202` / `info ok`），且第 8 步直连核验显示 `latest` 仍是旧版本。
-  - **怎么批准**（**必须由维护者带 2FA 操作**）：到 **npmjs.com → Staged Packages** 标签页，核对后点 **Approve**；或在 npm CLI **≥ 11.15.0** + Node **≥ 22.14.0** 下执行 `npm stage approve <stage-id>`（`npm stage list` 可以先列出待批准的版本）。
+- **`npm publish` 明明成功了（exit 0 / `info ok`），registry 上却查不到新版本**：本账号/包会走 npm 的**暂存发布（staged publishing）**——registry 返回 **`202 Accepted`**，npm 视之为成功，但版本在放行前不进公开 packument：`latest` 不变、用户装不到。别把它当成「发布失败」去重试，更**不要**改版本号重发（那只会再多一个待批准/待处理的暂存版本）。
+  - **怎么认出来**：**只看第 8 步的直连核验水位**（`time.modified` 是否前进、`time['X.Y.Z']` 是否存在）。`+ dsh-connect-workbuddy@X.Y.Z` 那一行**不是**判据——5.24.8 实测 `PUT 202` 与 `+` 行**同时出现**，之后约 4.5 分钟版本才出现在 packument（**自动放行，无人点 Approve**）。所以「有 `+` 行」既不排除暂存、也不等于瞬时可见。
+  - **两种放行路径**：其一，npm 自动处理（5.24.8 即是，notice「being processed and may take a few minutes」对应这段窗口）；其二，维护者带 2FA 批准——到 **npmjs.com → Staged Packages** 标签页核对后点 **Approve**，或在 npm CLI **≥ 11.15.0** + Node **≥ 22.14.0** 下 `npm stage approve <stage-id>`（`npm stage list` 可先列出）。直连核验超过 10 分钟仍不过，再走批准。
   - **为什么本机 `npm stage` 用不了**：本机 npm 是 **11.12.x**，而暂存发布的 CLI 支持从 **11.15.0** 才有——`npm stage` 会报 `Unknown command: "stage"`，那是 **CLI 太旧，不是命令不存在**。要么升级 npm，要么直接用网页批准。
-  - 参考：[Staged publishing for npm packages](https://docs.npmjs.com/staged-publishing/)。v3.0.0、v3.0.2 发布时都撞到这一点，且**两次都不是失败**——版本最终是在维护者批准后才出现在 registry 上。
-- **发布后 `npm view ... version` 还是旧版本 / 甚至 `@新版本` 报 404**：**先别断定发布失败**。本机 `~/.npmrc` 的本地代理会缓存 registry 响应——用第 8 步的 `curl --noproxy '*'` 直连命令复核，或 `npm view --prefer-online`。v1.4.0 发布时就是这样被误判过一次。真正的失败特征是：`npm publish` 输出里**没有** `+ dsh-connect-workbuddy@X.Y.Z` 那一行。
+  - 参考：[Staged publishing for npm packages](https://docs.npmjs.com/staged-publishing/)。v3.0.0、v3.0.2 撞到的是「需人工批准」，5.24.8 撞到的是「自动放行 + 延迟可见」——**三者都不是失败**，区别只在放行方式与耗时。
+  - **另一个短暂的假信号**（5.24.8 实测，约 1–2 分钟）：packument 已能看到新版本、`dist.tarball` 却仍回 `404 {"error":"Not found"}`——registry 元数据与 tarball 的 CDN 边缘复制分开生效。同样**不是失败、不要重发**，稍后重下即可；核对请以 `shasum` 对齐本地 `npm pack` 基线为准。
+- **发布后 `npm view ... version` 还是旧版本 / 甚至 `@新版本` 报 404**：**先别断定发布失败**。本机 `~/.npmrc` 的本地代理会缓存 registry 响应——用第 8 步的 `curl --noproxy '*'` 直连命令复核，或 `npm view --prefer-online`。v1.4.0 发布时就是这样被误判过一次。**直连仍查不到时，先按上一条区分「暂存/延迟可见」与真失败**（`+` 那一行不是判据，`time.modified` 水位才是）。真失败的签名是 npm 明确报错退出（EOTP 之外），或 `PUT` 既非 201 也非 202。
 - **`npm whoami` 报 E401**：说明 `~/.npmrc` 里的 `_authToken` 已失效（注意 `npm whoami` 偶尔会回显**缓存**的上一次结果，别被它迷惑）。先 `npm login --auth-type=web` 重新登录再发布。
 - **`npm error code E404 ... GET https://registry.npmjs.org/-/v1/done?authId=***`**：**2FA 会话过期**，不是包名错、也不是网络问题（npm 轮询约 92 次 ≈4.6 分钟后作废该 authId）。重跑 `npm publish` 生成新链接即可，**不需要改版本号**——此时包一个字节都没上传。
 - **想用 `authId` 判断「这条链接属于哪次运行」——做不到，别试**：npm **自己**就把 `authId` 遮蔽成 `***` 写进日志（与上一条登录链接的 `***` 同源），所以它不可能出现在任何日志里。要归属请换指纹：**轮询次数**（近百次 = 超时；十几次就 `GET 200` = 当场确认成功）、日志起始时间（文件名即 UTC 时间戳）、`~/.zsh_history`。详见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §2。

@@ -8,17 +8,23 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "target": "es2024",
-    "lib": ["es2024", "dom"],
+    "lib": [
+      "es2024",
+      "dom"
+    ],
     "jsx": "react-jsx",
     "allowImportingTsExtensions": true,
     "esModuleInterop": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
   "include": [
     "src/client",
     "src/dsh-llm-augment.d.ts",
     "tests/pool-render-helpers.tsx",
+    "tests/settings-jump.spec.tsx",
     "tests/pool-render.spec.tsx",
     "tests/account-tools-placement.spec.tsx",
     "tests/pool-card-render.spec.tsx",
@@ -47,7 +53,7 @@
     "tests/issue63-quota-notice.spec.tsx",
     "tests/card-model-sweep.spec.tsx",
     "tests/composer-panel-freshness.spec.tsx",
-    "tests/settings-route.spec.tsx",
+    "tests/card-settings-surface.spec.tsx",
     "tests/issue77-card-first-paint.spec.tsx",
     "tests/promo-card.spec.tsx",
     "tests/promo-badge.spec.ts",
@@ -55,6 +61,8 @@
     "tests/busy-icon-card.spec.tsx",
     "tests/model-label-slot.spec.tsx",
     "tests/model-label-slot-coexistence.spec.tsx",
+    "tests/model-label-seat.spec.tsx",
+    "tests/model-label-wiring.spec.tsx",
     "tests/cli-bridge-live-pill.spec.tsx",
     "tests/issue120-picker-rate-duplicate.spec.tsx",
     "tests/issue120-promo-discount.spec.ts",
@@ -64,6 +72,16 @@
     "tests/issue170-status-retry.spec.tsx",
     "tests/sidebar-panel-page.spec.tsx",
     "tests/sidebar-panel-optin.spec.tsx",
-    "tests/device-profile-dialog.spec.tsx"
+    "tests/device-profile-dialog.spec.tsx",
+    "tests/issue215-context-budget-radio.spec.tsx",
+    "tests/cn-base-card.spec.tsx",
+    "tests/capabilities-layout.spec.tsx",
+    "tests/image-model-picker.spec.tsx",
+    "tests/model-label-diagnostics.spec.ts",
+    "tests/plugin-icon.spec.tsx",
+    "tests/sticky-boundary.spec.tsx",
+    "tests/poll-interval.spec.tsx",
+    "tests/optin-policy.spec.tsx",
+    "tests/issue261-gate-hint.spec.tsx"
   ]
 }

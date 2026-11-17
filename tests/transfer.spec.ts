@@ -61,6 +61,58 @@ describe('parseTransferFile', () => {
     expect(() => parseTransferFile('{"a":1}')).toThrow('array')
     expect(() => parseTransferFile('[{"uid":"u1"},42]')).toThrow('item 2')
   })
+
+  /**
+   * ISSUE #229: 「导出的账号 JSON 文件导入失败 … 导出导入流程闭环失效」.
+   *
+   * The importer demanded a bare array. Several sibling tools — and this
+   * plugin's OWN `?action=export` answer, which is `{accounts: [...]}` — wrap the
+   * same records one level down, so a user who saved that JSON verbatim had a
+   * file that already held every record and was still refused. The loop has to
+   * close against the files that exist, not only the one shape the reader
+   * happened to write first.
+   */
+  it('reads the records out of the wrappers sibling tools emit', () => {
+    const records = [siblingRecord(), siblingRecord({ uid: 'u-2' })]
+    // A bare array stays the primary format.
+    expect(parseTransferFile(JSON.stringify(records))).toHaveLength(2)
+    // THE one that closes the loop: this plugin's own export response body.
+    expect(parseTransferFile(JSON.stringify({ accounts: records }))).toHaveLength(2)
+    expect(parseTransferFile(JSON.stringify({ data: records }))).toHaveLength(2)
+    expect(parseTransferFile(JSON.stringify({ records }))).toHaveLength(2)
+    // …and the envelope-of-envelope form, bounded to one extra level.
+    expect(parseTransferFile(JSON.stringify({ code: 0, data: { accounts: records } }))).toHaveLength(2)
+  })
+
+  it('is bounded at one extra level, and proves it by walking deep', () => {
+    // THIS TEST EXISTS BECAUSE THE FIRST VERSION OF THE FIX LIED.
+    //
+    // `recordsOf` recursed unconditionally while its comment said "bounded on
+    // purpose: one extra level". The claim was false — measured, an array of
+    // records wrapped 200 levels deep was still accepted, which defeats the very
+    // reason the wrappers are recognized BY NAME: a log dump with an array under
+    // `data` would have been read as a credential file.
+    //
+    // A comment cannot be tested. This asserts the bound by walking past it.
+    const records = [siblingRecord()]
+    expect(parseTransferFile(JSON.stringify({ data: { accounts: records } }))).toHaveLength(1)
+    let deep: unknown = records
+    for (let i = 0; i < 200; i += 1) deep = { data: deep }
+    expect(() => parseTransferFile(JSON.stringify(deep))).toThrow('array')
+  })
+
+  it('still refuses a document whose shape it does not recognize, and says what it saw', () => {
+    // Not every object is a transfer file: a wrapper must be recognized BY NAME.
+    // Scanning for "the first array anywhere" would accept a log dump.
+    expect(() => parseTransferFile(JSON.stringify({ unrelated: [] }))).toThrow('array')
+    // The message names the actual top level, so 「导入失败」 becomes actionable
+    // instead of leaving the user to guess whether the file or the importer is wrong.
+    expect(() => parseTransferFile(JSON.stringify({ a: 1, b: 2 }))).toThrow('a, b')
+    expect(() => parseTransferFile('null')).toThrow('null')
+    // A wrapper whose array holds a non-object still reports the POSITION, which
+    // is what lets the user find the broken record in an editor.
+    expect(() => parseTransferFile(JSON.stringify({ accounts: [{ uid: 'u1' }, 42] }))).toThrow('item 2')
+  })
 })
 
 describe('previewTransferFile', () => {
@@ -225,5 +277,83 @@ describe('mergeTransferRecords', () => {
     expect(merged.imported).toBe(8)
     expect(merged.skipped).toBe(0)
     expect(merged.changes.size).toBe(8)
+  })
+})
+
+
+/**
+ * ISSUE #229, SECOND REPORT: a sibling tool's export is rejected before parsing.
+ *
+ * The first round of that issue fixed the wrapper (`{accounts: [...]}`). The
+ * user then reported the OTHER half: a Cockpit-Tools file of ONE account is
+ * 108 KiB — because it carries `quota_raw` and `usage_raw` snapshots that this
+ * plugin never reads — and the upload died with a bare `Failed to fetch` before
+ * any parser ran (the transfer route shared the probe's 64 KiB body cap and
+ * destroyed the socket on overflow). So there are two independent defects here
+ * and both must stay fixed: the file's SIZE must not decide whether it imports,
+ * and the redundant snapshots must not be carried forward.
+ *
+ * These cases pin the second one. The route-level cap is pinned in
+ * `web-status.spec.ts`, where the reader lives.
+ */
+/**
+ * One account in the shape a sibling tool exports, with the REAL measured
+ * payload sizes: `access_token` ~1568 chars, `refresh_token` ~1570, and the two
+ * raw snapshots that dominate — `quota_raw` ~29 KiB, `usage_raw` ~29 KiB.
+ * A single such account measured 108 KiB on disk.
+ */
+function cockpitAccount(extraQuotaBytes = 0) {
+  return {
+    access_token: 'x'.repeat(1568),
+    refresh_token: 'y'.repeat(1570),
+    uid: '100000000001',
+    nickname: '账号A',
+    email: 'someone@example.com',
+    domain: 'workbuddy.cn',
+    expiresAt: Date.now() + 3_600_000,
+    auth_raw: { auth: { t: 1 }, account: { uin: '100000000001' } },
+    quota_raw: { blob: 'q'.repeat(29_687 + extraQuotaBytes) },
+    usage_raw: { blob: 'u'.repeat(29_392) },
+  }
+}
+
+describe('redundant raw snapshots (issue #229)', () => {
+  it('strips *_raw snapshots but keeps auth_raw', () => {
+    const file = JSON.stringify([cockpitAccount()])
+    const before = Buffer.byteLength(file)
+    const records = parseTransferFile(file)
+    const after = Buffer.byteLength(JSON.stringify(records))
+    // Measured: 62 KiB down to 3.3 KiB for ONE account. Pinning a ratio rather
+    // than an exact byte count keeps this honest under any future field change.
+    expect(after).toBeLessThan(before / 4)
+    expect(records).toHaveLength(1)
+    expect(records[0]).not.toHaveProperty('quota_raw')
+    expect(records[0]).not.toHaveProperty('usage_raw')
+    expect(records[0]).toHaveProperty('auth_raw')       // uin lives here
+    expect(after).toBeLessThan(before * 0.3)
+  })
+
+  it('the credential still imports correctly after stripping', () => {
+    const records = parseTransferFile(JSON.stringify([cockpitAccount()]))
+    const cred = credentialOfTransferRecord(records[0]!)
+    expect(cred).toBeDefined()
+    expect(cred?.accessToken).toHaveLength(1568)
+    expect(cred?.uid).toBe('100000000001')
+    // `auth_raw` survives BECAUSE it carries the billing `uin`: dropping it would
+    // change which vault account a re-import lands on, not just the file size.
+    expect(records[0]!['auth_raw']).toBeDefined()
+  })
+
+  it('a bare array with no *_raw keys is returned unchanged (identity)', () => {
+    const file = JSON.stringify([{ access_token: 'abc', uid: 'u1' }])
+    const records = parseTransferFile(file)
+    expect(records[0]).toHaveProperty('access_token', 'abc')
+  })
+
+  it('wrapper forms still parse AND get stripped', () => {
+    const file = JSON.stringify({ accounts: [cockpitAccount()] })
+    const records = parseTransferFile(file)
+    expect(records).toHaveLength(1)
+    expect(records[0]).not.toHaveProperty('quota_raw')
   })
 })

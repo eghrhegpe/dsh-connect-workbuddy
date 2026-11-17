@@ -157,6 +157,35 @@ describe('workBuddyAccountCredits', () => {
     expect(rows).toHaveLength(ACCOUNTS.length)
     expect(rows.every(row => row.excludedBy === undefined)).toBe(true)
   })
+
+  it('carries the lapsing amount and its instant to the panel (issue #263)', async () => {
+    // The reporter's ask — "每个账号快要过期的积分能不能在账号里简单的表达出来"
+    // — cannot be answered by this route's balance alone: the panel renders
+    // `row.credits` and nothing else, so without these two fields the composer
+    // popover has no way to know a balance is about to evaporate. Both must
+    // survive the mapping, because the amount is what is printed and the instant
+    // is what the hover needs.
+    const rows = await workBuddyAccountCredits(deps({ store: () => storeOf(ACCOUNTS) }), 'cn')
+    const first = rows.find(row => row.id === ACCOUNTS[0]!.id)
+    expect(first?.credits).toBe(1875)
+    expect(first?.expiringSoon, 'the amount must reach the panel').toBe(75)
+    expect(first?.nearestExpiryMs, 'and the instant, for the hover').toBe(1_800_000_000_000)
+  })
+
+  it('reports no lapsing amount when the balance read failed', async () => {
+    // An unread balance must not come with `expiringSoon: 0`. "0 lapsing" is a
+    // measurement, and claiming one for an account nobody measured is how a row
+    // that should read "—" starts asserting the user's credits are safe.
+    const rows = await workBuddyAccountCredits(deps({
+      store: () => ({
+        accounts: async () => ACCOUNTS,
+        credentialFor: async (id: string) => (id === ACCOUNTS[0]!.id ? CREDENTIAL : undefined),
+      }) as never,
+      client: { ...deps().client, fetchCredits: async () => { throw new Error('upstream down') } },
+    }), 'cn')
+    expect(rows.every(row => row.expiringSoon === undefined)).toBe(true)
+    expect(rows.every(row => row.nearestExpiryMs === undefined)).toBe(true)
+  })
 })
 
 describe('workBuddyWebStatus', () => {
@@ -698,6 +727,104 @@ describe('registerWorkBuddyStatusRoute', () => {
     }
   }
 
+  /**
+   * A request double that replays `body` as chunks the moment a listener is
+   * attached — which is how a real `IncomingMessage` behaves: the handler calls
+   * `on('data', …)` and the bytes follow. Attaching all listeners before
+   * emitting would deadlock the handler, which awaits the body.
+   */
+  function streamingReq(body: string, chunkSize: number, url: string) {
+    const queue: { ev: string, cb: (c?: Buffer) => void }[] = []
+    let started = false
+    let destroyed = false
+    const start = (): void => {
+      if (started) return
+      started = true
+      // DEFERRED BY ONE TURN, like a real socket. Emitting synchronously from
+      // inside the first `on('data')` call would fire every chunk (and `end`)
+      // before the reader has attached its `end` listener — a deadlock that the
+      // route would never see from a real `IncomingMessage`.
+      queueMicrotask(() => {
+        for (let at = 0; at < body.length; at += chunkSize) {
+          const chunk = Buffer.from(body.slice(at, at + chunkSize))
+          for (const entry of queue) if (entry.ev === 'data') entry.cb(chunk)
+        }
+        for (const entry of queue) if (entry.ev === 'end') entry.cb()
+      })
+    }
+    return {
+      method: 'POST',
+      url,
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1:62283' },
+      on: (ev: string, cb: (c?: Buffer) => void) => {
+        queue.push({ ev, cb })
+        if (ev === 'data') start()
+      },
+      removeAllListeners: (ev: string) => {
+        for (let at = queue.length - 1; at >= 0; at -= 1) if (queue[at]!.ev === ev) queue.splice(at, 1)
+      },
+      pause: () => {},
+      // RECORDED, not thrown: the reader calls this from inside its own
+      // `on('data')` handler, so a throw here is swallowed by the stream's
+      // emitter and would prove nothing. The test asserts on the flag instead.
+      destroyed: () => destroyed,
+      destroy: () => { destroyed = true },
+    }
+  }
+
+  it('accepts a 110 KiB transfer upload instead of resetting the connection (issue #229)', async () => {
+    // THE REPORTED FAILURE, reproduced: a Cockpit-Tools export is ~108 KiB, and
+    // the transfer route used to share the probe's 64 KiB cap. Over it, the
+    // reader called `req.destroy()`, so no response could be sent at all and the
+    // browser surfaced a bare `Failed to fetch`.
+    const seen: string[] = []
+    const handler = await mountTransferHandler({
+      transfer: {
+        exportAccounts: async () => ({ accounts: [] }),
+        importAccounts: async () => ({ imported: 0, skipped: 0 }),
+        previewImport: async (_region, text) => {
+          seen.push(text)
+          return { accounts: [], total: 0 }
+        },
+      },
+    })
+    const req = streamingReq(
+      JSON.stringify({ text: 'x'.repeat(110_000) }),
+      16 * 1024,
+      '/plugins/dsh-connect-workbuddy/transfer?region=cn&action=preview',
+    )
+    const { res, status } = response()
+    await handler(req as never, res)
+    expect(status()).toBe(200)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.length).toBe(110_000)
+  })
+
+  it('answers 413 with a readable message when a body really is over the cap', async () => {
+    // The cap still has to bite — just not silently. A named error class is what
+    // lets the route answer 413 rather than 500: too large is the CLIENT's error,
+    // and a 500 would send the reader looking for a server-side fault.
+    const handler = await mountTransferHandler({
+      transfer: {
+        exportAccounts: async () => ({ accounts: [] }),
+        importAccounts: async () => ({ imported: 0, skipped: 0 }),
+        // Reached only if the cap fails to bite — which is itself the assertion.
+        previewImport: async () => ({ accounts: [], total: 0 }),
+      },
+    })
+    const body = JSON.stringify({ text: 'x'.repeat(65 * 1024 * 1024) })
+    const req = streamingReq(body, 1024 * 1024, '/plugins/dsh-connect-workbuddy/transfer?region=cn&action=preview')
+    const { res, status, body: bodyOf } = response()
+    await handler(req as never, res)
+    expect(status()).toBe(413)
+    // THE POINT OF THE FIX: the response still reaches the client. Destroying the
+    // socket is what turned this into a bare `Failed to fetch`.
+    expect(req.destroyed()).toBe(false)
+    // The message names the limit, so the user can act on it instead of reading
+    // a bare `Failed to fetch`.
+    expect((bodyOf() as { error: string }).error).toContain('request body too large')
+  })
+
   it('refuses a GET on the transfer route with 405 before reading anything', async () => {
     const handler = await mountTransferHandler()
     const { res, status } = response()
@@ -1161,6 +1288,91 @@ describe('registerWorkBuddyStatusRoute', () => {
     const { res, status } = response()
     await handler(request('GET'), res)
     expect(status()).toBe(405)
+  })
+
+  /**
+   * Issue #261: the harness binds loopback and a reverse proxy forwards Host
+   * unchanged, so `req.socket.localAddress` is 127.0.0.1 while the browser
+   * addresses the public authority. Without a declared trust list every route
+   * answers 403 `host-not-trusted`; with one, BOTH the Host and Origin halves
+   * must admit it. The Origin header is included on purpose: a fixture with
+   * only Host would prove the Host half and leave the Origin half untested.
+   */
+  describe('trustedHosts lets a reverse-proxied authority through (issue #261)', () => {
+    /** A request exactly as a proxied same-origin browser POST sends it. */
+    function proxyRequest(
+      host = '192.168.1.250:8443',
+      origin = 'https://192.168.1.250:8443',
+    ) {
+      return {
+        method: 'POST',
+        url: '/',
+        headers: { host, origin },
+        // The harness is bound to 127.0.0.1; the proxy reaches it there.
+        socket: { localAddress: '127.0.0.1' },
+      }
+    }
+
+    it('refuses the proxied request when no authority is declared (pre-#261)', async () => {
+      const handler = await mountCheckinHandler()
+      const { res, status, body } = response()
+      await handler(proxyRequest(), res)
+      expect(status()).toBe(403)
+      expect(body()).toMatchObject({ error: 'host-not-trusted' })
+    })
+
+    it('admits the proxied request when its authority is declared', async () => {
+      // Volatile config is read at REQUEST time, so the getter is what the route
+      // calls. A value captured once at mount would fail the mutation check.
+      let configured = false
+      const handler = await mountCheckinHandler({ trustedHosts: () => configured ? ['192.168.1.250:8443'] : [] })
+      const before = response()
+      await handler(proxyRequest(), before.res)
+      expect(before.status(), 'empty list must still refuse').toBe(403)
+
+      // Same mounted route, no reload: the deployer adds the authority and the
+      // very next request must pass. This is why trustedHosts is a function.
+      configured = true
+      const after = response()
+      await handler(proxyRequest(), after.res)
+      expect(after.status()).toBe(200)
+    })
+
+    it('still refuses a different authority and an attacker domain', async () => {
+      const handler = await mountCheckinHandler({ trustedHosts: () => ['192.168.1.251:8443'] })
+      const other = response()
+      await handler(proxyRequest(), other.res)
+      expect(other.status()).toBe(403)
+      expect(other.body()).toMatchObject({ error: 'host-not-trusted' })
+
+      const attacker = response()
+      await handler(proxyRequest('evil.example:8443', 'https://evil.example:8443'), attacker.res)
+      expect(attacker.status()).toBe(403)
+    })
+
+    it('applies the trust list to the Origin half too', async () => {
+      // Host matches the declared authority but Origin is foreign: the Host gate
+      // admits it and the Origin gate must refuse with its OWN error, proving the
+      // two halves are not sharing a single "trusted" decision for the whole
+      // request (which would let a foreign page drive a credit-spending route).
+      const handler = await mountCheckinHandler({ trustedHosts: () => ['192.168.1.250:8443'] })
+      const { res, status, body } = response()
+      await handler(proxyRequest('192.168.1.250:8443', 'https://evil.example:8443'), res)
+      expect(status()).toBe(403)
+      expect(body()).toMatchObject({ error: 'origin-not-trusted' })
+    })
+
+    it('a port-less entry matches on any port, an explicit-port entry only its own', async () => {
+      const portless = await mountCheckinHandler({ trustedHosts: () => ['192.168.1.250'] })
+      const anyPort = response()
+      await portless(proxyRequest(), anyPort.res)
+      expect(anyPort.status()).toBe(200)
+
+      const exact = await mountCheckinHandler({ trustedHosts: () => ['192.168.1.250:8443'] })
+      const wrongPort = response()
+      await exact(proxyRequest('192.168.1.250:9443', 'https://192.168.1.250:9443'), wrongPort.res)
+      expect(wrongPort.status()).toBe(403)
+    })
   })
 
   describe('requireLoopback covers every registered route', () => {

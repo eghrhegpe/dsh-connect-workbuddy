@@ -690,6 +690,48 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
     }))
   }, [editDraft, pool])
 
+  /**
+   * Hand the order back to the credit policy (issue #240).
+   *
+   * WHY THIS MUST EXIST. Once any member is listed in `orderAccountIds`, the
+   * ranking puts the manual order ahead of every credit key, and nothing else
+   * ever clears that list — there was no control that did, so a single stray
+   * click on ↑ pinned the pool to that order forever. The reporter's complaint
+   * ("I can only fix it by hand-sorting") is that state: they wanted the
+   * automatic policy back and the card offered no way to ask for it.
+   *
+   * `[]` rather than deleting the field: the Host treats an empty list and an
+   * absent one identically (`rankPool` reads it as "not listed = sorted last",
+   * and the credit keys then decide everything), and an explicit empty array
+   * round-trips through the settings schema without relying on how a missing
+   * key is merged. Membership is untouched — this clears the ORDER only, which
+   * is the same separation the two fields exist to keep.
+   */
+  const setSortManual = useCallback((manual: boolean): void => {
+    editDraft(current => {
+      const here = current.memberAccountIds.filter(id => (pool?.accounts ?? [])
+        .some(account => account.accountId === id))
+      if (!manual) {
+        // 自动排序: drop the order and let every credit key decide again. Only
+        // the ORDER is touched — membership is a separate decision and clearing
+        // it here would silently empty the pool.
+        return current.orderAccountIds.some(id => here.includes(id))
+          ? { ...current, orderAccountIds: [] }
+          : current
+      }
+      // 手动排序: keep the order the user is looking at. When none is saved yet,
+      // the visible sequence IS the intent, so materialise it explicitly rather
+      // than leaving the list empty — an empty list would render as "automatic"
+      // and the switch would bounce straight back.
+      const visible = [...current.orderAccountIds.filter(id => here.includes(id)),
+        ...here.filter(id => !current.orderAccountIds.includes(id))]
+      return {
+        ...current,
+        orderAccountIds: sameOrder(visible, current.orderAccountIds) ? current.orderAccountIds : visible,
+      }
+    })
+  }, [editDraft, pool])
+
   /** Run one batch action against the Host. */
   const runAction = useCallback(async (action: 'checkin' | 'test'): Promise<void> => {
     setBusy(action)
@@ -948,6 +990,68 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
       }
     }
   }, [appendLog, onRefresh, region, t])
+
+  /**
+   * RE-TEST THE ONE ACCOUNT WHOSE STATED COOLDOWN HAS RUN OUT — by itself, once.
+   *
+   * The row used to print 「被限流 · 限流时段已过 · 重新测试以确认」: a verdict, a
+   * note that the verdict had expired, and a chore for the reader, in one line
+   * that contradicted itself. The owner's answer was that the plugin should
+   * simply measure that single account rather than write such a sentence, so
+   * this does exactly that: one account, one request, no click.
+   *
+   * WHY AN EFFECT rather than a decision taken while rendering: `runRowTest` is
+   * async and writes state, and a render must never start requests. Running after
+   * the snapshot has been painted means the row first shows the honest
+   * 「恢复时间已到 · 待复核」, which the new measurement then replaces.
+   *
+   * ONCE PER ACCOUNT PER MOUNT. The old record keeps being rendered until the new
+   * one lands, so without `autoRetested` every re-render in that window would
+   * fire another test, and a pool of limited accounts would hammer the upstream.
+   * A FAILED re-test is final too: the row keeps its stale record instead of
+   * looping on a route that is refusing.
+   *
+   * ONE AT A TIME. Any write in flight — a batch, a removal, another row's test —
+   * returns early; the next candidate is picked on the render after the previous
+   * one has flipped its own probe. Firing them together would race the refresh
+   * each of them triggers (the same reason the batch is serialized).
+   */
+  const autoRetested = useRef(new Set<string>())
+  useEffect(() => {
+    if (!mounted.current || pool === undefined || !active.enabled) return
+    if (rowBusyAccountId !== undefined || busy !== undefined) return
+    // The manual 测试 button is disabled in exactly these two states (see the
+    // row's `testDisabled`), so firing here would run a probe the user has been
+    // told cannot run.
+    if (pool.targetModelSource === 'none' || pool.targetModelSource === 'stale') return
+    const now = Date.now()
+    for (const account of pool.accounts) {
+      // Members only: an unchecked row is listed for the user to opt into, and
+      // spending a measurement on it would be work nobody asked for.
+      if (!active.memberAccountIds.includes(account.accountId)) continue
+      const probe = account.probe
+      if (probe === undefined || probe.retryAtMs === undefined) continue
+      // Only the two WAIT-AND-SEE cooldowns are re-measured, and this is the same
+      // rule `availabilityLine` states: an `ok` record never waits, whatever
+      // instant came with it (an `ok` probe carries the monthly quota reset), and
+      // an exhausted quota or a rejected credential is not cleared by waiting —
+      // Credit recovery is confirmed by a balance read after check-in, top-up
+      // or package refresh, rather than a paid model probe on a timer.
+      if (probe.outcome !== 'rate-limited' && probe.outcome !== 'model-busy') continue
+      // A cooldown that still RUNS is not this state: the row already states its
+      // countdown (「… 之后可再用」), and the number it states is the upstream's own
+      // answer. Re-testing it now would spend a request to learn what the row is
+      // already saying, and would hammer upstream on every render.
+      if (probe.retryAtMs > now) continue
+      if (autoRetested.current.has(account.accountId)) continue
+      // Marked BEFORE the request, because the request is what takes time: the
+      // re-render at `setRowBusyAccountId` happens before the await settles, and
+      // a check taken afterwards would leave a window with no entry in the set.
+      autoRetested.current.add(account.accountId)
+      void runRowTest(account.accountId)
+      return
+    }
+  }, [active.enabled, active.memberAccountIds, busy, pool, rowBusyAccountId, runRowTest])
 
   /**
    * Claim ONE benefit on ONE account, from its row (issue #79).
@@ -1282,6 +1386,22 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
     // before anything can be acted on.
     h('div', { className: 'dsm-workbuddy-pool-head' },
       h('h3', { className: 'dsm-workbuddy-pool-title' }, t('row.poolTitle')),
+      // The free-model quota caveat, in the gap beside the heading (moved here
+      // on request; before that it sat under the region pair, and briefly above
+      // the model list).
+      //
+      // WHY BESIDE THE HEADING. It is a CAVEAT that applies to the whole tab —
+      // every account below serves the same gateways, so the limit is a property
+      // of the panel rather than of one row, one account or one model. Sitting
+      // on the heading's own line makes it read as a note ON this section
+      // instead of as a paragraph that interrupts whatever follows it. It is the
+      // space that was empty anyway: the heading is short and the serving-account
+      // badge is pushed to the right edge.
+      //
+      // BOLD, and deliberately not an error banner: it corrects the assumption
+      // that ×0 means unlimited (issue #56), and the behaviour it states is
+      // normal product behaviour rather than a failure.
+      h('p', { className: 'dsm-workbuddy-free-quota-warn' }, t('row.tabFreeQuotaWarn')),
       // One slot, not two. With the pool off this is the picker — the name is
       // there because the control carries it, so a badge repeating it would be
       // the same fact twice in one row of pixels. With the pool on there is
@@ -1472,6 +1592,39 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
             disabled: effectiveMembers.length === 0 || !canEditPool,
             onClick: () => selectAll(false),
           }, t('row.poolSelectNone')),
+          /**
+           * HOW THIS POOL ORDERS ITS ACCOUNTS — a two-state switch (issue #240).
+           *
+           * Both states are always rendered, with the active one pressed, because
+           * the pair IS the explanation: "自动排序 / 手动排序" told the user which
+           * mode they were in only after they had already guessed. A single
+           * "reset" button (the first attempt at this) said nothing at all in the
+           * automatic state — it simply vanished, so the card never stated which
+           * of the two policies was in force.
+           *
+           * Choosing 自动排序 clears the manual order; choosing 手动排序 keeps the
+           * order currently on screen and marks the draft manually ordered. That
+           * is why "manual" needs no separate list to seed: the rows the user is
+           * looking at ARE the order they are choosing, and `orderIds` already
+           * derives it from the visible sequence.
+           */
+          h('span', {
+            className: 'dsm-workbuddy-pool-sortseg',
+            role: 'group',
+            'aria-label': t('row.poolSortModeTitle'),
+          },
+            ...([false, true] as const).map(manual => h('button', {
+              key: manual ? 'manual' : 'auto',
+              type: 'button',
+              className: `dsm-workbuddy-pool-sortseg-btn${orderIsManual === manual ? ' dsm-workbuddy-pool-sortseg-on' : ''}`,
+              'aria-pressed': orderIsManual === manual,
+              // Manual ordering is only meaningful with something to order: an
+              // empty pool would switch to a mode whose arrows do not exist.
+              disabled: !canEditPool || (manual && effectiveMembers.length === 0),
+              title: manual ? t('row.poolSortManualTitle') : t('row.poolSortAutoTitle'),
+              onClick: () => { void setSortManual(manual) },
+            }, manual ? t('row.poolSortManual') : t('row.poolSortAuto'))),
+          ),
         ),
       ),
       // The batch bar sits HERE — under the member heading, above the rows —
@@ -1597,13 +1750,28 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
           ),
 
       h('div', { className: `dsm-workbuddy-pool-table${pool.checkinSupported ? ' dsm-workbuddy-pool-table-checkin' : ''}` },
+        // ONE TEMPLATE, TWO READERS: the header and the rows place their cells
+        // by the same AREA NAMES (see the grid in styles.ts), so a label cannot
+        // end up over a different cell than the one it names.
+        //
+        // The cells are emitted in READING ORDER — line one left to right, then
+        // line two — and the areas, not the order, decide where each one lands.
+        // That is also why the check-in is absent rather than empty where the
+        // region has none: an empty cell still claims its area.
         h('div', { className: 'dsm-workbuddy-pool-row dsm-workbuddy-pool-row-head' },
-          h('span', null, t('row.poolColumnAccount')),
-          h('span', null, t('row.poolColumnCredits')),
-          h('span', null, t('row.poolColumnProbe')),
-          pool.checkinSupported ? h('span', null, t('row.poolColumnCheckin')) : null,
-          // The per-row actions column: no header text, the buttons speak.
-          h('span', null),
+          // The first area is labelled 账号, but the account cell begins with a
+          // checkbox, so the NAME starts 38px into it (measured at 1120px). A
+          // header flush with the cell edge therefore hangs in the margin and
+          // labels nothing — the reader has to guess where the column starts.
+          h('span', { className: 'dsm-workbuddy-pool-col-account' }, t('row.poolColumnAccount')),
+          h('span', { className: 'dsm-workbuddy-pool-col-credits' }, t('row.poolColumnCredits')),
+          h('span', { className: 'dsm-workbuddy-pool-col-probe' }, t('row.poolColumnProbe')),
+          pool.checkinSupported
+            ? h('span', { className: 'dsm-workbuddy-pool-col-checkin' }, t('row.poolColumnCheckin'))
+            : null,
+          // The actions area: no header text, the buttons speak. It still needs
+          // its cell, or the area named in the template would have no box.
+          h('span', { className: 'dsm-workbuddy-pool-col-actions' }),
         ),
         ...(() => {
           const ordered = sortAccountsByOrder(pool.accounts, orderIds)
@@ -1677,7 +1845,11 @@ export function AccountPool(props: AccountPoolProps): ReturnType<typeof h> | nul
               // impossible to set, and the next Save then had nothing to write.
               // Still the draft, never a claim about the running pool:
               // `poolRunning` (saved) remains the single source for what is live.
-              moveEnabled: active.enabled && isMember && canEditPool,
+              // Arrows exist only where they can act: manual mode. Gating on
+              // `orderIsManual` rather than merely on membership is what makes
+              // the two modes visually distinct — automatic shows the dashed
+              // badge and nothing else.
+              moveEnabled: active.enabled && isMember && canEditPool && orderIsManual,
               onMoveUp: () => { void moveMember(account.accountId, -1) },
               onMoveDown: () => { void moveMember(account.accountId, 1) },
               moveUpDisabled: left <= 0,
@@ -1873,11 +2045,38 @@ function renderAccountRow(input: {
   const name = account.accountName === '' ? t('row.accountUnnamed') : account.accountName
   const excluded = exclusionText(t, account.excludedBy)
   const probe = account.probe
+  /**
+   * Would the exclusion label say what line two already says?
+   *
+   * Both facts come from the SAME measurement: `excludedBy` is derived from the
+   * probe, so for every outcome that doubles as an exclusion reason (rate-limited,
+   * model-busy, out-of-credit, credential-rejected, account-restricted,
+   * unavailable, not-found, failed) the label is a second copy of the verdict a
+   * few pixels away. Comparing the REASON CODE, not the translated string: the
+   * string comparison this replaces covered only `rate-limited`, so 「模型繁忙 ·
+   * … · 模型繁忙」 and 「积分用尽 · … · 积分用尽」 still printed the verdict twice —
+   * and it would have silently un-fixed itself on the next wording change.
+   *
+   * With no probe at all the label is not duplicated but REUSED: `availabilityLine`
+   * falls back to exactly this text.
+   */
+  const excludedRepeatsVerdict = excluded === undefined
+    || probe === undefined
+    || probe.outcome === account.excludedBy
   // The sentence comes from the SHARED rule (`account-state.ts`) so the
   // composer credits panel prints the identical words for the identical
-  // measurement. An untested account has nothing to say, and the card supplies
-  // its own "never tested" wording for that case.
-  const outcomeLine = availabilityLine(t, account) ?? t('row.poolNeverTested')
+  // measurement.
+  //
+  // `undefined` has TWO meanings, and they must not collapse into one: no
+  // measurement at all ("never tested"), and a measurement whose cooldown has
+  // expired, which deliberately states nothing because its verdict is stale and
+  // the pool has already put the account back among its candidates. Rendering the
+  // second as 「未测试」 would be a new falsehood — the account WAS tested, and the
+  // provenance line beside it still dates that test.
+  const availability = { ...account, checkinSupported }
+  const measuredButSilent = probe !== undefined && availabilityLine(t, availability) === undefined
+  const outcomeLine = availabilityLine(t, availability)
+    ?? (probe === undefined ? t('row.poolNeverTested') : undefined)
   // The reason worth inlining, from the ONE rule both tables share (see
   // `probe-reason.ts`). It is absent for a limited account — whose body just
   // repeats the reset time printed beside it — and shortened otherwise, because
@@ -1964,8 +2163,15 @@ function renderAccountRow(input: {
                     className: 'dsm-workbuddy-pool-rank dsm-workbuddy-pool-rank-auto',
                     title: t('row.poolRankAutoTitle'),
                   }, t('row.poolRankAuto')),
-              // Move arrows render only while the pool is ON and this row is
-              // editable; first/last stay visible (disabled) so rows never shift.
+              // Move arrows render ONLY in manual mode (issue #240). In
+              // automatic order there is nothing for them to express: the rows
+              // are sorted by the credit keys, so an arrow would either do
+              // nothing visible or silently switch the pool to manual — the
+              // user-visible complaint that prompted this was a screenshot of
+              // four rows all reading 「自动排序」 with arrows beside them.
+              //
+              // First/last still RENDER in manual mode (disabled), so rows never
+              // shift when the edge is reached.
               moveEnabled
                 ? h('span', { className: 'dsm-workbuddy-pool-move' },
                     h('button', {
@@ -2004,22 +2210,24 @@ function renderAccountRow(input: {
         checked
           ? null
           : h('span', { className: 'dsm-workbuddy-pool-not-member' }, t('row.poolNotMember')),
-        excluded === undefined
-          ? probe === undefined ? null : h('span', null, t('row.poolTestedAt', { at: formatShortClock(probe.atMs) }))
-          : h('span', { className: 'dsm-workbuddy-pool-excluded' }, excluded),
       ),
     ),
     h('span', { className: 'dsm-workbuddy-pool-credits' },
       account.credits === undefined
         ? h('span', null, '—')
         : h('b', null, formatNumber(account.credits)),
+      // The credits figure, and ONLY a warning worth acting on.
+      //
+      // A plain expiry date used to sit here too ("最近积分包 11/27 03:46 过期").
+      // It was removed by request: on every row it is a date months out that no
+      // one is deciding anything with, and it cost the credits cell a second line
+      // on all of them. The amount that is about to lapse still prints — that one
+      // IS actionable — and the absolute date stays reachable where the question
+      // is actually asked (the usage panel's own expiry column).
       account.expiringSoon !== undefined && account.expiringSoon > 0
         ? h('span', { className: 'dsm-workbuddy-pool-soon' },
             t('row.poolCreditSoon', { count: formatNumber(account.expiringSoon) }))
-        : account.nearestExpiryMs === undefined
-          ? null
-          : h('span', { className: 'dsm-workbuddy-pool-soon-plain' },
-              t('row.poolCreditNearest', { at: formatShortClock(account.nearestExpiryMs) })),
+        : null,
       // Claimable benefits (issue #79). Rendered ONLY when there is at least one:
       // a claimed campaign and a lapsed one both arrive here ABSENT, so the line
       // disappears by itself once nothing is left to take — that absence is the
@@ -2080,7 +2288,56 @@ function renderAccountRow(input: {
       className: 'dsm-workbuddy-pool-probe',
       ...probe?.message === undefined ? {} : { title: probe.message },
     },
-      h('span', { className: 'dsm-workbuddy-pool-probe-main' }, probeLine),
+      // ONE LINE, not two: the verdict and the moment it was measured are one
+      // sentence ("被限流 · … 之后可再用 · 测试于 11/07 17:36"). As separate rows
+      // they read as two unrelated statements, and the second one was nothing but
+      // a timestamp costing a whole line of height. The owner asked for these two
+      // on one line and for the whole row to be exactly three; the provenance row
+      // below is the third and last.
+      h('span', { className: 'dsm-workbuddy-pool-probe-line' },
+        // NOTHING to assert on an elapsed cooldown: see `availabilityLine`. The
+        // verdict is stale, the instant is behind us, and the re-check is the
+        // card's own job — so the cell keeps only the timestamp, which is still
+        // true and still answers "how old is this reading".
+        measuredButSilent ? null : h('span', { className: 'dsm-workbuddy-pool-probe-main' }, probeLine),
+        // Why this account is out of the running, and when it was last measured —
+        // state about the ACCOUNT, so it belongs on the state line beside the
+        // verdict rather than up on the identity line wedged against the name.
+        //
+        // SUPPRESSED WHEN IT WOULD REPEAT THE VERDICT. `excludedBy: 'rate-limited'`
+        // and a rate-limited probe both say 「被限流」, and the state line would then
+        // print it twice, a few pixels apart. The verdict on this line is the more
+        // precise one (it carries the reset time), so the coarse exclusion label is
+        // dropped in exactly that case. Every other exclusion reason — out of
+        // credit, credential rejected, account restricted — is a fact the verdict
+        // does NOT state, so those still print.
+        excludedRepeatsVerdict || excluded === undefined
+          ? null
+          // A separator, because this is a SECOND fact rather than a continuation
+          // of the verdict: without it the line read as one run-on sentence
+          // (「… 约 60 分钟后模型繁忙」) once the two fragments shared a line. The
+          // old layout hid that by putting them in separate cells.
+          : h('span', { className: 'dsm-workbuddy-pool-probe-sep' }, '·'),
+        excludedRepeatsVerdict ? null : h('span', { className: 'dsm-workbuddy-pool-excluded' }, excluded),
+        // The timestamp ALWAYS follows the verdict, whichever of the two above
+        // was printed: it dates the measurement the line reports, and dropping it
+        // whenever an exclusion label appeared left the row with a verdict and no
+        // date — the same "when was this measured?" gap the merge was meant to
+        // close. Muted and smaller than the verdict: it is the timestamp OF the
+        // verdict, not a second finding.
+        //
+        // The separator is conditional on there being something BEFORE it, and
+        // that is the silent-row case: an elapsed cooldown prints no verdict, so an
+        // unconditional separator left the line starting with a dangling 「·」 —
+        // measured, and it reads as a rendering bug precisely where the row is
+        // trying to say nothing.
+        probe === undefined || measuredButSilent && excludedRepeatsVerdict
+          ? null
+          : h('span', { className: 'dsm-workbuddy-pool-probe-sep' }, '·'),
+        probe === undefined
+          ? null
+          : h('span', { className: 'dsm-workbuddy-pool-tested-at' }, t('row.poolTestedAt', { at: formatShortClock(probe.atMs) })),
+      ),
       // The provenance row renders ONLY when there is something to say: an
       // untested account has no measurement to date, and an empty second line
       // would add height to every row while explaining nothing.
@@ -2110,14 +2367,27 @@ function renderAccountRow(input: {
         // measured before the model changed must not look like it applies to the
         // current one. That case is exactly `modelId !== poolModelId`, and it is
         // still stated — including "unknown", which differs from any named model.
+        //
+        // The separator is part of this branch, so line three reads as a list
+        // (pill · age · model) instead of letting the model note run into the age
+        // with nothing but the flex gap between them — measured, 「2 小时前 未记录
+        // 模型」 read as one doubled fragment rather than two facts.
         probe !== undefined && probe.modelId !== poolModelId
-          ? h('span', { className: 'dsm-workbuddy-pool-prov-model' },
-              probe.modelId === undefined
-                ? t('row.poolProbeModelUnknown')
-                : t('row.poolProbeModel', { model: probe.modelId }))
+          ? [
+              h('span', { key: 'sep', className: 'dsm-workbuddy-pool-prov-sep' }, '·'),
+              h('span', { key: 'model', className: 'dsm-workbuddy-pool-prov-model' },
+                probe.modelId === undefined
+                  ? t('row.poolProbeModelUnknown')
+                  : t('row.poolProbeModel', { model: probe.modelId })),
+            ]
           : null,
       ),
     ),
+    // LINE TWO, between the verdict and the actions — and AFTER the probe in the
+    // DOM, not before. It used to be emitted first (its old grid area was on the
+    // identity line), which meant a screen reader reached 「已签到」 before the
+    // verdict it belongs with while the eye met it after. Now the DOM order is the
+    // visual order on that line: verdict → check-in → buttons.
     checkinSupported
       ? h('span', { className: 'dsm-workbuddy-pool-checkin' },
           // Enterprise accounts have no consumer check-in at all (issue #129):
@@ -2138,11 +2408,20 @@ function renderAccountRow(input: {
       // Absent entirely where the region has no check-in: an empty column would
       // still imply the state exists and is merely unknown.
       : null,
-    // Per-row actions, RIGHT side of the row: test this one account, and forget
+    // Per-row actions, LAST cell of the row: test this one account, and forget
     // this account's plugin-stored credential. The test reuses the batch's
     // probe (one measurement, one vocabulary); the removal deletes ONLY the
     // vault entry — a desktop sign-in reappears on the next rescan, which the
     // log message states instead of a silent no-op.
+    //
+    // WHY THE LAST CELL. These used to sit INSIDE the account cell, pushed to
+    // its right edge, because a separate actions track put three small buttons on
+    // a line of their own below the credits. Moving them back into the account
+    // cell wedged them between the name and the credits, so the reader met the
+    // buttons before the facts they act on. The row has ONE form at every width
+    // now (no stacked variant), and as its last cell the buttons share the
+    // verdict line, right-aligned: who it is (line 1) → what state it is in
+    // (line 2) → what you can do about it (line 2, at the end).
     h('span', { className: 'dsm-workbuddy-pool-row-actions' },
       // 设备参数入口。放在「测试」左边：它改的是"这个账号以什么身份出现"，
       // 与"它现在能不能用"是同一层的问题，两个按钮挨着才读得通。
@@ -2240,6 +2519,12 @@ function renderSettings(input: {
     h('div', { className: 'dsm-workbuddy-pool-card-head' },
       h('h4', { className: 'dsm-workbuddy-pool-card-title' }, t('row.poolSettingsTitle')),
     ),
+    // The icon style is NOT here any more: it decides what the plugin looks like in
+    // the sidebar and the page header, which is what the plugin MAY DO on the
+    // user's behalf rather than how its account pool is configured — the same
+    // distinction that puts the switch groups on the 能力 tab. It also applied
+    // itself on the click with no Save button, and this block's own note promises
+    // 「点保存才生效」, so the two contradicted each other a few pixels apart.
     // Reference text, at the top of the settings block and OUT of the member
     // block: it explains the badges and arrows in the table above, so it belongs
     // under the data rather than in front of it.

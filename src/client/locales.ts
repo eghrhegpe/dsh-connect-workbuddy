@@ -12,6 +12,12 @@
 
 export const en = {
   'nav.panel': 'WorkBuddy',
+  'row.iconStyleLead': 'Appearance — what the plugin looks like, not what it may do.',
+  'row.iconStyleLabel': 'Icon style',
+  'row.iconStyleHint': 'Takes effect on the click in the sidebar, the page header and the panel. The default is this plugin\'s own icon; the alternative skin follows the theme\'s text colour. The choice is stored in this browser only.',
+  'row.iconStyleClaude': 'Claude style',
+  'row.iconStyleOriginal': 'Default icon',
+  'row.iconStyleSaveFailed': 'The icon choice could not be saved. Check browser storage permissions.',
   'nav.back': 'Back to conversation',
   'row.title': 'WorkBuddy credits & models (dsh-connect-workbuddy)',
   'row.desc': 'Use WorkBuddy models in DSH: each refresh reads every model\'s credit multiplier from the upstream catalog, image input is toggled per model, several accounts can be switched or failed over automatically, and daily check-in plus your remaining credits are one click away. The domestic and international sides are two independent providers, each with its own account — use both at the same time.',
@@ -66,6 +72,13 @@ export const en = {
   // hence the automatic retry and the button) from a refused request.
   'row.usageErrorHint': 'Could not read the account status: {message}. The local DSH service may have just restarted — retrying automatically.',
   'row.usageRetry': 'Retry',
+  // The Host's loopback gate refused the card's OWN request with 403 (issue
+  // #261). The body names the gate, and that is the only actionable fact:
+  // re-signing in to WorkBuddy cannot change a Host header. Generic error copy
+  // ("sign back in", "the service may have just restarted") is false here.
+  'row.usageGateRefusedTitle': 'The host refused this card\'s request (HTTP 403)',
+  'row.usageGateHostRefused': 'The host did not recognise the address this page was opened from, so it refused the request before the plugin could read anything. This is not a sign-in problem — signing in again will not help. Open DSH at its local address (127.0.0.1) instead of a LAN address or reverse proxy; if you must use that address, add it to this plugin\'s trustedHosts setting (same authority as the host\'s --trusted-host).',
+  'row.usageGateOriginRefused': 'The host refused the request because the page that sent it came from a different site. Open this card from inside the DSH window itself, not from a bookmark to a mirrored page.',
   'row.poolErrUnavailable': 'The account pool is not available in this build (or its batch route is missing). Restart the app; if it persists, the plugin needs reinstalling.',
   'row.poolErrFailed': 'The batch failed on the host side: {message}',
   'row.poolErrHttp': 'The batch was refused (HTTP {status}). Check the plugin is up to date and try again.',
@@ -103,7 +116,7 @@ export const en = {
   // registration) rather than pick an account, and because every one of them is
   // due sub-options that a flat list under the tab bar had no room for.
   'row.panelCapabilities': 'Capabilities',
-  'row.panelCapabilitiesHint': 'What the plugin may do on your behalf. Each switch takes effect on the click — there is no Save button in this section.',
+  'row.panelCapabilitiesHint': 'What the plugin may do on your behalf. The switches take effect on the click — there is no Save button for them. The one field at the top (the CN gateway) is a draft and saves on its own button, because a half-typed host must never become the live one.',
   'row.panelDiag': 'Diagnostics',
   'row.panelAria': 'Card sections',
   'row.diagHint': 'What this card actually read, so a report can quote it. Nothing here changes a setting.',
@@ -129,7 +142,6 @@ export const en = {
   'row.cardCrashed': 'The configuration area failed to render.',
   'row.cardCrashedHint': 'The model provider itself is unaffected — chat and credits keep working. Quote the line above in a bug report.',
   'row.modelsTitle': 'Models',
-  'row.modelsSummary': '{count} enabled',
   // Shown in the section header while the list is COLLAPSED. The save/discard
   // buttons live inside the fold, so without this a user could hide their own
   // unsaved edits behind it with nothing on screen saying so.
@@ -163,17 +175,14 @@ export const en = {
   'row.modelEffortFollowNamed': 'Default ({effort})',
   'row.modelUnknown': 'Unknown',
   'row.modelCapabilityPending': 'Only capabilities advertised by WorkBuddy are shown.',
-  // The two one-click sweeps (issue #61 follow-up, mirroring the sibling `trae`
-  // plugin). Cost is stated in the HINT rather than a confirm dialog, per the
-  // maintainer's choice: the "all" run covers models the user did not enable, so
-  // it spends more than the enabled-only run.
+  // The sweep (issue #61 follow-up, mirroring the sibling `trae` plugin). Cost is
+  // stated in the HINT rather than a confirm dialog. The "all models" variant was
+  // removed on request: it spent credit on models the user had deliberately
+  // switched off, and the same information is reachable by enabling one first.
   'row.modelsTestEnabled': 'Test enabled models',
-  'row.modelsTestAll': 'Test all models',
   'row.modelsTesting': 'Testing {done}/{total}…',
   'row.modelsTestEnabledHint': 'Tests every model you have ENABLED, one request each — each probe sends a real-volume request, so this spends real credit (about 0.01 per model at the default 25000-token size). Rows show their verdict as it lands. Stops early if the credential is rejected.',
-  'row.modelsTestAllHint': 'Tests EVERY model in this region\'s catalog, including the ones you have NOT enabled — so it costs noticeably more than "test enabled models". Same per-probe cost, same early stop on a rejected credential.',
   'row.tpsSweepEnabled': 'Measure speed (enabled)',
-  'row.tpsSweepAll': 'Measure speed (all)',
   'row.tpsSweepEnabledHint': 'Measures OUTPUT SPEED for every model you have ENABLED: three runs each, taking the median. Unlike the availability probes above, this sends a tiny prompt and asks for 256 output tokens back, so it costs far less per model (measured 0.01–0.15 credit against 0.72), because this gateway prices by input. Speed matters because DSH dispatches models as parallel sub-agents, so a slow model costs wall-clock time across the whole run.',
   'row.tpsTesting': 'Measuring {done}/{total}…',
   'row.tpsMeasure': 'Speed',
@@ -198,8 +207,6 @@ export const en = {
   'row.probeRateLimitedAt': '✗ Rate limited · usable again after {at}',
   'row.probeModelBusyUnknown': '✗ This model is loaded right now · not your account — another account will not help; wait about a minute or switch models',
   'row.probeModelBusyAt': '✗ This model is loaded right now · not your account; retry after {at}, or switch models',
-  'row.probeOutOfCreditUnknown': '✗ Not enough credits · the upstream gave no time for when it frees up',
-  'row.probeOutOfCreditAt': '✗ Not enough credits · quota refreshes {at}',
   'row.probeCredentialRejected': '✗ WorkBuddy refused this account\'s token — sign in again or pick another account',
   'row.probePolicyRejected': '✗ WorkBuddy\'s server refused this request under its content policy — re-signing in won\'t help; try the desktop app or another region/account',
   'row.probeChannelRejected': '✗ The gateway refused the PROMPT itself, not this account — the opening of a system message matched its third-party-agent filter, so another account or region answers the same way',
@@ -264,11 +271,18 @@ export const en = {
   'row.transferNoToken': 'no token in this record',
   'row.transferCancel': 'Cancel',
   'row.transferError': 'Transfer failed: {message}',
+  'row.transferNoService': 'Could not reach the local plugin service ({size} KiB sent). The file may be too large, or the service may be restarting — try again, and if it keeps failing, trim the file and retry.',
 
   // ---- Account pool ----
   'row.poolTitle': 'Account pool',
   'row.poolNoCandidate': 'No account in this pool can be used right now.',
-  'row.poolNoCandidateHint': 'Members are rate-limited, out of credits, rejected, or unreachable. Rate limits, drained quotas and transient failures return to the pool on their own — at the time the upstream states, or after a 30-minute fallback. Only a rejected credential needs a new sign-in.',
+  // Careful: "drained quotas" must NOT be listed with the time-based recoveries.
+  // Since credit exhaustion stopped clearing on a timer (a balance read is the
+  // only evidence), an account out of credits does NOT come back on its own —
+  // it comes back once a check-in or a top-up actually lands. Saying otherwise
+  // here promises a recovery the pool will never perform, on the one screen the
+  // user reads precisely because nothing is serving.
+  'row.poolNoCandidateHint': 'Members are rate-limited, out of credits, rejected, or unreachable. Rate limits and transient failures return to the pool on their own — at the time the upstream states, or after a 30-minute fallback. An account out of credits returns once a balance read confirms replenishment (check-in or top-up). Only a rejected credential needs a new sign-in.',
   // The POOL-level verdict for "every member is blocked by the SAME model"
   // (issue #64). Distinct from `poolNoCandidate` above, which blames the
   // ACCOUNTS; here the accounts are fine and the model is the wall. Without this
@@ -321,10 +335,21 @@ export const en = {
   'row.poolLogBenefitFailed': '{accountName} claim failed: {message}',
   'row.poolBenefitHint': 'Claim it on the plans page: {url}',
   'row.poolCreditSoon': '{count} expiring within 3 days',
-  'row.poolCreditNearest': 'Nearest package expires {at}',
+  // The banner above the account pool (issue #263). Same fact as
+  // `row.poolCreditSoon`, so it keeps the same wording, but it NAMES the
+  // account: `status.credits` is the selected account's answer, not a pool
+  // total, and an unlabelled figure above a multi-account table would be read
+  // as the table's sum.
+  'row.creditExpirySoon': '{accountName}: {count} credits expiring within 3 days',
+  // The one printed expiry date in this plugin's account surfaces. Hover-only
+  // per row by the 5.20.22 decision; here it appears once for the account.
+  'row.creditExpiryEarliest': 'Earliest expiry: {time}',
   'row.poolExcludedRateLimited': 'Rate limited',
   'row.poolExcludedModelBusy': 'Model busy',
   'row.poolExcludedOutOfCredit': 'Out of credits',
+  'row.creditCheckinTomorrow': 'Retry after tomorrow’s check-in',
+  'row.creditCheckinRetry': 'Retry after check-in',
+  'row.creditAwaitReplenishment': 'Awaiting credit replenishment',
   'row.poolExcludedRejected': 'Rejected',
   'row.poolExcludedAccountRestricted': 'Account restricted upstream',
   'row.poolExcludedUnusable': 'Unusable',
@@ -416,7 +441,10 @@ export const en = {
   // below must stay in the same order as that comparator.
   'row.poolOrderRulesTitle': 'How this pool chooses an account',
   'row.poolOrderRulesIntro': 'The pool always picks the first account that can actually be billed right now. The rules below are checked in order — the first one that separates two accounts decides; later rules only break ties.',
-  'row.poolOrderRuleUsable': '1. Can it be billed right now? Accounts that are rate-limited, out of credit, credential-rejected, or failing are moved to the back until their cooldown ends. This outranks everything, including your own order below.',
+  // "until their cooldown ends" is accurate for the cooldown outcomes only.
+  // Credit exhaustion has no cooldown any more, so it is named separately rather
+  // than being folded into a clause that would promise it clears on a clock.
+  'row.poolOrderRuleUsable': '1. Can it be billed right now? Accounts that are rate-limited, credential-rejected, or failing are moved to the back until their cooldown ends; an account out of credit stays out until a balance read confirms replenishment. This outranks everything, including your own order below.',
   'row.poolOrderRuleExpiring': '2. Does it have credits expiring within 3 days? Yes goes first. This also outranks your manual order — see the note below.',
   'row.poolOrderRuleManual': '3. Your manual order. The position you set with the ↑ / ↓ arrows. Accounts you never ordered are placed after every ordered one.',
   'row.poolOrderRuleNearestExpiry': '4. Which expiry comes first? Between accounts that both have credits expiring, the one losing them sooner goes first.',
@@ -449,7 +477,12 @@ export const en = {
   // wording reads correctly for every rank and matches the badge's "No. N".
   'row.poolRankManualTitle': 'You placed this account at position {rank} in the pool manually.',
   'row.poolRankAuto': 'Auto',
-  'row.poolRankAutoTitle': 'Not manually sorted yet: the pool spends expiring credits first, then picks accounts by remaining balance. Use ↑/↓ to set your own order.',
+  'row.poolRankAutoTitle': 'Automatic: the pool spends expiring credits first, then picks accounts by remaining balance. To set your own order, switch the control above to Manual.',
+  'row.poolSortModeTitle': 'Serving order',
+  'row.poolSortAuto': 'Automatic',
+  'row.poolSortAutoTitle': 'Hand it to the credit policy: spend expiring credits first, then pick by remaining balance. Switching here clears the manual order; checked members are unaffected.',
+  'row.poolSortManual': 'Manual',
+  'row.poolSortManualTitle': 'Serve in the order you set, top row first. Switching here keeps the order currently on screen; use ↑/↓ to adjust it.',
   'row.poolMoveUpTitle': 'Move account up in this pool\'s order',
   'row.poolMoveDownTitle': 'Move account down in this pool\'s order',
   'row.poolMoveUpAria': 'Move {accountName} up in this pool\'s order',
@@ -512,7 +545,7 @@ export const en = {
   'sdk.statusError': 'The SDK could not be loaded',
   'sdk.statusDisabled': 'Turned off in settings',
   'sdk.masterLabel': 'Use the real-device SDK',
-  'sdk.masterHint': 'On: discover the installed desktop SDK, fetch its device token in a background child process and keep it fresh every 10 minutes. Off: none of that happens — no discovery, no child process, no prewarming — so the Real tier has no token to send. The Virtual tier is unaffected (its ids come from the local salt), so turning this off is safe if you only want virtual devices.',
+  'sdk.masterHint': 'On: discover the installed desktop SDK, fetch its device token in a background child process and keep it fresh every 10 minutes. Off: none of that happens — no discovery, no child process, no prewarming — so the Real tier has no token to send. The Virtual tier is unaffected (its ids come from the local salt), so turning this off is safe if you only want virtual devices. The switch takes effect immediately: turning it on starts fetching at once and turning it off stops the timer, with no plugin reload.',
   'sdk.bundle': 'SDK',
   'sdk.runtime': 'Runtime',
   'sdk.fetched': 'Last fetched',
@@ -548,6 +581,9 @@ export const en = {
   // a picture costs ~5.71 credits on CN and ~0.03 internationally (measured
   // 2026-10-25; the media catalog carries no price, the settled usage.credit
   // does). The tool reports the actual charge either way.
+  'row.modelToolsHint': 'These three decide what the model may DO on this tab: which commands it can run, and whether it can spend credits generating images or video. Each takes effect on the click.',
+  'row.channelRejectHint': 'One switch, on its own because it is the only one here that spends a real request every time it fires. Read its description before turning it on.',
+  'row.sidebarPanelLead': 'Where the card itself appears. This one only affects navigation — it changes no request and spends nothing.',
   'row.upstreamHint': 'These change what the gateway sees, not which provider serves the call. All of them are sampled when the plugin mounts, so reload the plugin (or restart DSH) after changing one.',
   'row.usageIdentityLabel': 'Make the usage page record these calls like the official client',
   'row.usageIdentityHint': 'Adds the X-IDE-* headers (which fill the 使用端 column, otherwise blank) and sends conversation ids as 32-hex UUIDv7. Display alignment only: the User-Agent and the request body never change. Off by default because the evidence comes from a reporter, not from this plugin.',
@@ -565,8 +601,32 @@ export const en = {
   'row.channelRejectContinueHint': 'LAST RESORT, not a fix for 11128. When the gateway answers 400 with code 11128 (「被网关的渠道校验拦截」), the turn just fails: the plugin never retries it in place and never swaps accounts, because the gate matches the message contents and every account sends the same ones. Fixed system fingerprints are byte-identical every turn, so resending only pays for the same 400 again; since 5.13.1 `prepareChatBody` rewrites known phrases instead. The narrow case this can help is content that changes between turns. It sends the text below as a NEW turn and spends a real request each time. Stops after N CONSECUTIVE sends (default 1); one successful turn, or one message you type yourself, resets the count. Subagent sessions are never touched. Off by default. Takes effect immediately, no reload.',
   'row.channelRejectContinueLimit': 'Max consecutive sends:',
   'row.channelRejectContinueText': 'Text sent:',
+  'row.dropAllThinkingLead': 'Reasoning redaction — when the gateway refuses what we send.',
+  'row.dropAllThinkingLabel': 'Strip past thinking from requests (for 11128)',
+  'row.dropAllThinkingHint': 'LAST RESORT for 「被网关的渠道校验拦截」(400 / code 11128), and not a fix. The gateway scans the text of every request, and this plugin sends the model its own earlier reasoning as `reasoning_content` whenever a thinking block carries a signature — so past reasoning is one of the things being scanned. On, ALL thinking blocks are removed from the request: your messages, the tool calls and the answers are untouched, but the model no longer sees its own earlier reasoning, and that loss is real (it is the model working memory, not decoration). Off by default. Turn it on when the openings named in a 11128 can be matched to reasoning text in that session, which is what issue #213 measured. Takes effect on the next turn, no reload.',
   'row.cliBridgeLabel': 'Let the local CodeBuddy CLI do the work',
   'row.cliBridgeHint': 'Adds the codebuddy_ask tool and the /codebuddy command. Each call spends CodeBuddy quota. injectResult only affects /codebuddy — its result is injected back into the session, costing one DSH turn when the session is idle; tool calls never read it. Rate-limited: 6 turns per session per hour, 20 per process per hour, one turn at a time. Off by default.',
+  'row.cnBaseLabel': 'CN gateway host',
+  'row.cnBaseHint': 'Leave empty to use copilot.tencent.com. Set it only if your network resets that host by TLS SNI (connection fails in milliseconds while the WorkBuddy desktop app still works) — the app itself falls back to wb.tencentbuddy.com. Accepted hosts: any subdomain of copilot.tencent.com, tencentbuddy.com, workbuddy.cn or codebuddy.cn, over https. Chat, billing, catalog and check-in all follow it; your account and region do not change.',
+  'row.cnBasePlaceholder': 'https://wb.tencentbuddy.com',
+  'row.cnBaseInvalidMalformed': 'That is not a full URL. Include https:// and the host, e.g. https://wb.tencentbuddy.com',
+  'row.cnBaseInvalidInsecure': 'Only https is accepted — a plaintext host would send your token in the clear.',
+  'row.cnBaseInvalidHost': 'That host is not one of the CN brands. Use a subdomain of copilot.tencent.com, tencentbuddy.com, workbuddy.cn or codebuddy.cn.',
+  'row.cnBaseSaved': 'CN gateway saved. New requests use it; originals/CORS headers keep naming the CN web app.',
+  'row.cnBaseCleared': 'Back to the built-in CN gateway.',
+  'row.diagCnBase': 'CN gateway',
+  'row.diagCnBaseDefault': 'built-in (copilot.tencent.com)',
+  // The card's refresh cadence. Five fixed steps rather than a free number:
+  // this is what decides the plugin's upstream request volume.
+  'row.pollIntervalLead': 'Refresh frequency',
+  'row.pollIntervalLabel': 'Refresh the account table',
+  'row.pollIntervalHint': 'How often the card re-reads credits and check-in state. One refresh costs a credits read plus a check-in read per pooled account, so this is the setting that decides the plugin\'s upstream request volume. The composer account panel follows this value, so the two never disagree about one account. Takes effect on the next poll — no Save needed.',
+  'row.pollIntervalAria': 'Refresh frequency for the account table',
+  'row.pollInterval1m': 'Every 1 minute',
+  'row.pollInterval5m': 'Every 5 minutes (default)',
+  'row.pollInterval10m': 'Every 10 minutes',
+  'row.pollInterval30m': 'Every 30 minutes',
+  'row.pollInterval60m': 'Every 60 minutes',
   'row.sidebarPanelLabel': 'Show WorkBuddy in the sidebar',
   'row.sidebarPanelHint': 'Adds a WorkBuddy row to the DSH sidebar that opens this card as a full page. Off by default: the row takes a global sidebar slot shared by every installed plugin, and the Plugins page already reaches the same content. Takes effect on the click — no Save needed — and switching it off while the page is open returns you to the conversation.',
   // The three quick-adjust pins of the route: which model and which reasoning
@@ -597,6 +657,10 @@ export const en = {
   'row.videoModelLabel': 'Video model per mode',
   'row.videoModelHint': 'Pinned separately for text-to-video and image-to-video, from THIS region\'s own catalog — a model id does not carry across regions. A call that names no model uses the pin; with nothing pinned the tool takes the first model of that group. A pin the catalog no longer carries quietly falls back to the first model instead of failing.',
   'row.videoModelDefault': 'Default (first in the group)',
+  'row.imageModelLabel': 'Image model (watermark)',
+  'row.imageModelHint': 'WorkBuddy always stamps "AI生成 WORKBUDD>" on hunyuan-image-alpha output — the upstream has no switch to turn it off (issue #241). The only equivalent is a different model: hunyuan-image-v3.0 produces the same request WITHOUT a watermark, but costs about 11.1 credits per image instead of about 6, and caps output at 2048 px per edge / about 1 MP total (so 1024x1536 scales down to 836x1254, same ratio). Leave it on "default" to keep the cheaper, watermarked model with the full size range. CN gateway only.',
+  'row.imageModelDefault': 'Default (first in the group, watermarked)',
+  'row.imageModelWatermarkFree': 'Hunyuan Image v3.0 (no watermark — ~11.1 credits/image, smaller size limit)',
   // The media roster. It answers "what can this region actually draw" from the
   // region's own product configuration, which is the ONLY source of truth for
   // it: the catalog carries no price and no capability flag. Its IMAGE rows stay
@@ -634,6 +698,13 @@ export const en = {
   // creditPositionHintInline, which explains the picker beside it — one
   // sentence per control.
   'row.showCreditsHintInline': 'The balance for the account currently serving this tab. Click for per-account balances; it also refreshes every 5 minutes.',
+  // The new-model segment (opt-IN, off by default). The wording has to carry
+  // the one thing that makes "new" honest: it is FIRST SEEN BY THIS MACHINE, not
+  // newly listed upstream. On a fresh install every id is first-seen, so the
+  // switch is off until someone asks for it.
+  'row.showNewModels': 'Show newly seen models',
+  'row.showNewModelsHint': 'Adds a "· N new models" segment beside the credit readout, and a "new" mark on those rows in the model picker. "New" means this machine recorded the model id for the first time — it says nothing about when the upstream listed it. Off by default: on a new install the whole roster is "new".',
+  'row.showNewModelsHintInline': 'First seen by this machine, not newly listed upstream. Off by default — on a new install the whole roster counts as new.',
   // The supplement to a quota failure (issue #63), rendered as an INLINE
   // PARENTHETICAL in the conversation — one short clause, no dialog, no button.
   // The plugin no longer claims the `shell.quota-notice` chain seat, so this is
@@ -657,6 +728,11 @@ export const en = {
   'composer.credits': 'Credits',
   'composer.switchTo': 'Switch to {account}',
   'composer.current': 'In use',
+  // Hover-only, and the ONLY place this panel names an expiry instant
+  // (issue #263). The visible warning reuses `row.poolCreditSoon` — same fact,
+  // same measurement, so the two surfaces cannot drift apart — and this key
+  // only adds the "when", which 5.20.22 deliberately kept off the printed row.
+  'composer.creditSoonHint': 'Earliest expiry: {time}',
   'composer.noAccounts': 'No account in this region',
   'composer.signedOut': 'Not signed in',
   // The panel's link to this plugin's OWN settings. Kept SHORT ("Settings", not
@@ -665,8 +741,8 @@ export const en = {
   // title onto two lines. The panel is unmistakably this plugin's, and the
   // tooltip names the page, so nothing is lost by the short word.
   'composer.openSettings': 'Settings',
-  'composer.openSettingsHint': 'Open this plugin\'s settings page (accounts, models, switches)',
-  'composer.openSettingsFailed': 'This host offers no route to the plugin settings page',
+  'composer.openSettingsHint': 'Open this plugin\'s full page (accounts, models, switches)',
+  'composer.openSettingsFailed': 'This host offers no route to the plugin page',
   // The header's REFRESH control (left of settings). Named for what the reader
   // gets — this table brought up to date — rather than for the mechanism, which
   // is a probe batch. The hint has to say the mechanism out loud, because
@@ -716,6 +792,12 @@ export type WorkBuddySettingsKey = keyof typeof en
 
 export const zh: Record<WorkBuddySettingsKey, string> = {
   'nav.panel': 'WorkBuddy',
+  'row.iconStyleLead': '外观 —— 插件长什么样，不是它能做什么。',
+  'row.iconStyleLabel': '图标样式',
+  'row.iconStyleHint': '点一下立即应用到侧边栏、页头与面板。默认是本插件自己的图标；另一个皮肤跟随主题的文字颜色。选择只存在当前浏览器里。',
+  'row.iconStyleClaude': 'Claude 风格',
+  'row.iconStyleOriginal': '默认图标',
+  'row.iconStyleSaveFailed': '图标选择保存失败，请检查浏览器存储权限。',
   'nav.back': '返回会话',
   'row.title': '接入使用 WorkBuddy 积分与模型（dsh-connect-workbuddy）',
   'row.desc': '在 DSH 中使用 WorkBuddy 模型：每次刷新都按上游目录读取每个模型的积分倍率，图片输入可逐模型开关，多个账号可切换或由账号池自动换号，每日签到与剩余积分一键可查。国内版与国际版是两个独立供应商，各有自己的账号，可同时使用。',
@@ -760,6 +842,12 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.requestFailedHint': '刷新失败——下方为上次加载的数据：{message}',
   'row.usageErrorHint': '读取账号状态失败：{message}。本地 DSH 服务可能刚重启过，正在自动重试。',
   'row.usageRetry': '重试',
+  // 宿主的回环闸门用 403 拒绝了卡片自己的请求（issue #261）。body 点名了是哪道
+  // 门禁，这是唯一能据以行动的信息：重新登录 WorkBuddy 改不了 Host 头。这里若沿用
+  // 通用文案（「重新登录」「服务可能刚重启」）就是错的。
+  'row.usageGateRefusedTitle': '宿主拒绝了这张卡片的请求（HTTP 403）',
+  'row.usageGateHostRefused': '宿主没有认出你打开这个页面所用的地址，因此在插件读到任何数据之前就拒绝了请求。这不是登录问题——重新登录不会有用。请改用本机地址（127.0.0.1）打开 DSH，而不是局域网地址或反向代理；如果必须使用那个地址，请把它加进本插件的 trustedHosts 设置（与宿主的 --trusted-host 填同一个 authority）。',
+  'row.usageGateOriginRefused': '宿主因为发出这个请求的页面来自另一个站点而拒绝了它。请从 DSH 窗口内部打开这张卡片，而不是从镜像页面的书签进入。',
   'row.poolErrUnavailable': '本版本没有可用的账号池（或其批量接口缺失）。请重启应用；若仍不行，插件可能需要重新安装。',
   'row.poolErrFailed': '批量操作在宿主侧失败：{message}',
   'row.poolErrHttp': '批量操作被拒绝（HTTP {status}）。请确认插件是最新版本后重试。',
@@ -786,7 +874,7 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.panelAccounts': '账号',
   'row.panelModels': '模型',
   'row.panelCapabilities': '能力',
-  'row.panelCapabilitiesHint': '插件可以替你做什么。这些开关点一下立即生效 —— 这一区里没有保存按钮。',
+  'row.panelCapabilitiesHint': '插件可以替你做什么。这些开关点一下立即生效 —— 开关没有保存按钮。顶上那个「CN 网关主机」是草稿，由它自己的按钮保存：一个打到一半的主机名绝不该成为生效值。',
   'row.panelDiag': '诊断',
   'row.panelAria': '卡片分区',
   'row.diagHint': '这张卡片实际读到了什么，方便贴进问题反馈。这里没有任何会改动设置的控件。',
@@ -805,7 +893,6 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.cardCrashed': '配置区渲染失败。',
   'row.cardCrashedHint': '模型服务本身未受影响，对话与积分仍可用。反馈问题时请附上上面这行。',
   'row.modelsTitle': '模型',
-  'row.modelsSummary': '已启用 {count} 个',
   // 折叠态显示在标题行。保存/放弃按钮在折叠区里面，没有这个提示，用户会把
   // 自己未保存的改动藏到折叠后面，而界面上什么都不说。
   'row.modelsDirty': '有未保存的修改',
@@ -837,15 +924,13 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.modelEffortFollowNamed': '默认（{effort}）',
   'row.modelUnknown': '未知',
   'row.modelCapabilityPending': '仅展示 WorkBuddy 接口明确公布的模型能力。',
-  // 两个一键遍历按钮（issue #61 的后续，与同族 trae 插件对齐）。成本写在 title 提示里
-  // 而不是二次确认，按维护者的选择：「所有模型」含未启用的，所以比「仅启用」花得多。
-  'row.modelsTestEnabled': '一键测试启用模型',
-  'row.modelsTestAll': '一键测试所有模型',
+  // 遍历按钮（issue #61 的后续，与同族 trae 插件对齐）。成本写在 title 提示里
+  // 而不是二次确认。「所有模型」那个变体已按维护者要求删除：它会花积分在用户
+  // 特意关掉的模型上，而同样的信息可以先启用再测。
+  'row.modelsTestEnabled': '测试启用模型',
   'row.modelsTesting': '测试中 {done}/{total}…',
   'row.modelsTestEnabledHint': '逐个测试你**已启用**的模型，一个模型一次请求 —— 每次探测都发真实体积的请求，真花积分（默认 25000 token 体积下约 0.01/个）。每行的结果一出来就显示。凭据被拒时提前停止。',
-  'row.modelsTestAllHint': '测试本区域目录里的**每一个**模型，含**未启用**的 —— 所以比「仅测试启用模型」明显更贵。单次探测成本相同，凭据被拒时同样提前停止。',
-  'row.tpsSweepEnabled': '一键测速启用模型',
-  'row.tpsSweepAll': '一键测速所有模型',
+  'row.tpsSweepEnabled': '测速启用模型',
   'row.tpsSweepEnabledHint': '测**已启用**模型的**输出速度**：每个模型跑 3 次取中位数。和上面的可用性探测不同，它只发一个极小的提示、要求返回 256 个输出 token —— 这个网关按**输入**计价，所以单模型成本低得多（实测 0.01–0.15 积分，可用性探测是 0.72）。速度之所以重要：DSH 会把模型当子代理并行派发，慢模型拖的是整个任务的实际耗时。',
   'row.tpsTesting': '测速中 {done}/{total}…',
   'row.tpsMeasure': '测速',
@@ -870,8 +955,6 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.probeRateLimitedAt': '✗ 被限流 · {at} 之后可再用',
   'row.probeModelBusyUnknown': '✗ 该模型当前负载较高 · 不是账号被限流——换账号没用，建议等待约 1 分钟或切换模型',
   'row.probeModelBusyAt': '✗ 该模型当前负载较高 · 不是账号被限流；{at} 之后可重试，或切换模型',
-  'row.probeOutOfCreditUnknown': '✗ 积分不足 · 上游未给出何时恢复',
-  'row.probeOutOfCreditAt': '✗ 积分不足 · 积分包 {at} 刷新',
   'row.probeCredentialRejected': '✗ WorkBuddy 拒绝了这个账号的 token——请重新登录或换一个账号',
   'row.probePolicyRejected': '✗ WorkBuddy 服务端按内容策略拒绝了这次请求——重新登录无效；可在桌面端验证或切换区域/账号',
   // PLAIN TEXT, no `**bold**` markup: this label is rendered as a JSX text
@@ -940,11 +1023,16 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.transferNoToken': '此记录没有 token',
   'row.transferCancel': '取消',
   'row.transferError': '传输失败：{message}',
+  'row.transferNoService': '与本地插件服务通信失败（本次发送 {size} KiB）。可能是文件过大，或服务正在重启——请重试；若持续失败，请精简文件后再导入。',
 
   // ---- 账号池 ----
   'row.poolTitle': '账号池',
   'row.poolNoCandidate': '账号池里目前没有可用的账号。',
-  'row.poolNoCandidateHint': '成员要么在限流冷却中、要么积分耗尽、要么凭据被拒、要么上游无响应。限流、积分耗尽与瞬时故障都会自动回池——按上游给出的恢复时间，没给时间就按 30 分钟兜底，不需要你操作；只有「凭据被拒」需要重新登录。',
+  // 注意：「积分耗尽」不能和按时间恢复的那几类写在一起。自从积分耗尽改用
+  // 「余额读数」作为唯一证据，它**不会**自己按时间回池——要等签到或充值真的到账、
+  // 且有一次余额查询读到正数。写在一起就是承诺一件池子永远不会做的事，而这正是
+  // 用户"什么都用不了"时盯着的那个屏幕。
+  'row.poolNoCandidateHint': '成员要么在限流冷却中、要么积分耗尽、要么凭据被拒、要么上游无响应。限流与瞬时故障会自动回池——按上游给出的恢复时间，没给时间就按 30 分钟兜底；积分耗尽则要等一次余额查询确认到账（签到或充值）后才回池。只有「凭据被拒」需要重新登录。',
   // 「所有成员都撞在同一个模型上」的池级结论（issue #64）。与上面那条刻意分开：
   // 那条说的是**账号**不行，这条说的是**账号没问题、模型才是那堵墙**。没有它，
   // 卡片上每行「模型繁忙」加起来就成了一个整体上错误的结论，用户会去找一个不存
@@ -994,10 +1082,19 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.poolLogBenefitFailed': '{accountName} 领取失败：{message}',
   'row.poolBenefitHint': '去套餐与积分页领取：{url}',
   'row.poolCreditSoon': '{count} 积分 3 天内过期',
-  'row.poolCreditNearest': '最近积分包 {at} 过期',
+  // 账号池上方的提醒（issue #263）。与 `row.poolCreditSoon` 是同一个事实，措辞
+  // 也刻意保持一致，但这里**点名账号**：`status.credits` 是当前选用那个账号的
+  // 账单答案，不是整池合计，一个不带主语、又放在多账号表格上方的数字会被当成总和。
+  'row.creditExpirySoon': '{accountName}：{count} 积分将在 3 天内过期',
+  // 本插件账号相关界面里唯一打印出来的到期日期。按 5.20.22 的决定，行内只在
+  // 悬停时给出；这里只为一个账号出现一次。
+  'row.creditExpiryEarliest': '最早到期：{time}',
   'row.poolExcludedRateLimited': '被限流',
   'row.poolExcludedModelBusy': '模型繁忙',
   'row.poolExcludedOutOfCredit': '积分耗尽',
+  'row.creditCheckinTomorrow': '明日签到后重试',
+  'row.creditCheckinRetry': '签到后重试',
+  'row.creditAwaitReplenishment': '等待积分补充',
   'row.poolExcludedRejected': '被拒绝',
   'row.poolExcludedAccountRestricted': '账号被上游限制使用',
   'row.poolExcludedUnusable': '不可用',
@@ -1081,7 +1178,9 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   // 排序规则说明。顺序必须与 rankPool 的比较器完全一致（见 src/account-pool.ts）。
   'row.poolOrderRulesTitle': '本池如何挑选账号',
   'row.poolOrderRulesIntro': '池子总是先挑「现在确实能扣费的」账号。下面这些规则按顺序逐条比较，第一条分出胜负就停止，后面的只在平局时才看。',
-  'row.poolOrderRuleUsable': '1. 现在能扣费吗？被限流、积分耗尽、凭证被拒或调用失败的账号会被挪到后面，直到冷却结束。这一条优先级最高，压过下面的手动顺序。',
+  // 「直到冷却结束」只对真有冷却的那几类成立。积分耗尽已经没有冷却了，所以
+  // 单独说它，不塞进那个会让人以为"到点自动回池"的分句里。
+  'row.poolOrderRuleUsable': '1. 现在能扣费吗？被限流、凭证被拒或调用失败的账号会被挪到后面，直到冷却结束；积分耗尽的账号则要等一次余额查询确认到账后才回池。这一条优先级最高，压过下面的手动顺序。',
   'row.poolOrderRuleExpiring': '2. 有 3 天内会过期的积分吗？有就排前面。这一条同样压过手动顺序，原因见下方说明。',
   'row.poolOrderRuleManual': '3. 你排的手动顺序。就是用 ↑ / ↓ 设定的位置。没有手动排过的账号，会排在所有已排序账号之后。',
   'row.poolOrderRuleNearestExpiry': '4. 谁先过期？两个都有临期积分时，先到期的排前面。',
@@ -1109,7 +1208,12 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.poolRankLabel': '第 {rank} 位',
   'row.poolRankManualTitle': '你在本池中手动把该账号排在第 {rank} 位。',
   'row.poolRankAuto': '自动排序',
-  'row.poolRankAutoTitle': '还没有手动排序：池会先花临期积分，再按余额多寡选号。用 ↑/↓ 自己指定顺序。',
+  'row.poolRankAutoTitle': '自动排序：池会先花临期积分，再按余额多寡选号。想自己指定顺序，把上面的开关切到「手动排序」。',
+  'row.poolSortModeTitle': '选号顺序',
+  'row.poolSortAuto': '自动排序',
+  'row.poolSortAutoTitle': '交给积分规则：先花临期积分，再按余额多寡选号。切到这里会清空手动顺序，勾选的账号不受影响。',
+  'row.poolSortManual': '手动排序',
+  'row.poolSortManualTitle': '按你排的顺序选号（顶部优先）。切到这里会保留当前屏幕上的顺序，之后用 ↑/↓ 调整。',
   'row.poolMoveUpTitle': '在本池顺序中上移该账号',
   'row.poolMoveDownTitle': '在本池顺序中下移该账号',
   'row.poolMoveUpAria': '在本池顺序中上移 {accountName}',
@@ -1165,7 +1269,7 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'sdk.statusError': 'SDK 加载失败',
   'sdk.statusDisabled': '已在设置里关闭',
   'sdk.masterLabel': '启用真实设备 SDK',
-  'sdk.masterHint': '开启时：查找本机安装的桌面端 SDK、在后台子进程里取设备 token，并每 10 分钟换新一次。关闭时这些事一件都不做——不查找、不起子进程、不预热——「真实值」档因此没有 token 可发。「虚拟值」档不受影响（它的 id 由本机盐派生），只想用虚拟设备的话关掉是安全的。',
+  'sdk.masterHint': '开启时：查找本机安装的桌面端 SDK、在后台子进程里取设备 token，并每 10 分钟换新一次。关闭时这些事一件都不做——不查找、不起子进程、不预热——「真实值」档因此没有 token 可发。「虚拟值」档不受影响（它的 id 由本机盐派生），只想用虚拟设备的话关掉是安全的。开关即时生效：打开后立刻开始取，关掉即停掉定时器，都不用重载插件。',
   'sdk.bundle': 'SDK',
   'sdk.runtime': '运行时',
   'sdk.fetched': '最近取到',
@@ -1201,6 +1305,9 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   // 机制），所以默认关闭，文案也必须把单价说出来，而不是只给它一个名字。
   // 单价按区分：国内区约 5.71、国际区约 0.03 积分/张（2026-10-25 实测；目录
   // 里没有价格，只有结算时的 usage.credit），工具本身回报的是实扣值。
+  'row.modelToolsHint': '这三项决定模型在这个 tab 上能「做」什么：能跑哪些命令，以及能不能花积分生图、生视频。点一下即生效。',
+  'row.channelRejectHint': '单独一项，因为这里是唯一「每触发一次就真花一次请求」的开关。开启前请读完它的说明。',
+  'row.sidebarPanelLead': '卡片本身出现在哪。这一项只管导航，不改任何请求、不花任何额度。',
   'row.upstreamHint': '这一组改的是网关看到什么，不是由哪个 provider 提供服务。四项都在插件挂载时采样，改完需重载插件或重启 DSH。',
   'row.usageIdentityLabel': '让用量页把调用记成官方客户端的样子',
   'row.usageIdentityHint': '补上 X-IDE-* 头（「使用端」那一列就不会空白），并把会话 id 改成 32 位十六进制 UUIDv7。只影响显示：User-Agent 与请求正文永不变。默认关闭——证据来自报告者，本插件未在真机复现。',
@@ -1217,8 +1324,31 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.channelRejectContinueHint': '最后兜底，不是 11128 的修复。上游用 400 + code 11128（「被网关的渠道校验拦截」）拒绝时，这一轮就直接失败了：插件不会在原地重试，也不会换号——网关匹配的是消息内容，每个账号发出去都一样。固定 system 指纹每一轮逐字节相同，重发只会再付一次同一个 400；5.13.1 起由 `prepareChatBody` 按句改词处理。只有被拒内容刚好随轮次变化的窄情况才可能靠新回合碰过去。它会把下面这句作为新回合发出，每次真实消耗一次请求；默认只发 1 次、默认关闭；连续计数，成功一轮或你自己发一条消息即清零。子代理会话一律不碰，改完立即生效，不必重载插件。',
   'row.channelRejectContinueLimit': '连续发送上限：',
   'row.channelRejectContinueText': '发送的文本：',
+  'row.dropAllThinkingLead': '思考剥离 —— 网关拒收我们发出去的内容时。',
+  'row.dropAllThinkingLabel': '把历史思考从请求里剥掉（针对 11128）',
+  'row.dropAllThinkingHint': '「被网关的渠道校验拦截」（400 + code 11128）的最后兜底，不是修复。网关会扫描每一份请求的文本，而本插件会把模型过去的思考作为 reasoning_content 发出去（thinking 块带 signature 时就会），所以历史思考也是被扫的内容之一。开启后请求里的 thinking 块会被全部移除——你的消息、工具调用和回答不受影响，但模型看不到自己之前的思考，而这个代价是真的（那是它的工作记忆，不是装饰）。默认关闭。适用情形：这次 11128 报出的那几个开头，能与该会话里的 reasoning 文本逐字对上——#213 里被证实的就是这种情况。改完下一轮生效，不必重载插件。',
   'row.cliBridgeLabel': '允许调用本机 CodeBuddy CLI 干活',
   'row.cliBridgeHint': '开启后多出 codebuddy_ask 工具与 /codebuddy 指令；每次调用花 CodeBuddy 配额。injectResult 只影响 /codebuddy：其结果回注会话，会话空闲时多花一次 DSH 回合；工具调用不读它。限流：每会话每小时 6 回合、每进程每小时 20 回合、同时只跑一个回合。默认关闭。',
+  'row.cnBaseLabel': 'CN 网关主机',
+  'row.cnBaseHint': '留空即用 copilot.tencent.com。只有当你的网络按 TLS SNI 重置这个域名时才需要填（连接在毫秒级就失败，而同一台机器上的 WorkBuddy 桌面端正常——客户端自己会退回 wb.tencentbuddy.com）。可填 copilot.tencent.com、tencentbuddy.com、workbuddy.cn、codebuddy.cn 任一域名下的子域，且必须是 https。聊天、计费、模型目录、签到都会跟着走；账号与区域不会变。',
+  'row.cnBasePlaceholder': 'https://wb.tencentbuddy.com',
+  'row.cnBaseInvalidMalformed': '这不是一个完整 URL。请带上 https:// 与主机名，例如 https://wb.tencentbuddy.com',
+  'row.cnBaseInvalidInsecure': '只接受 https——明文主机会把你的 token 裸发出去。',
+  'row.cnBaseInvalidHost': '这个主机不在 CN 品牌里。请用 copilot.tencent.com、tencentbuddy.com、workbuddy.cn、codebuddy.cn 下的子域。',
+  'row.cnBaseSaved': 'CN 网关已保存，新请求即刻使用它；Origin/Referer 仍然自称 CN 网页端。',
+  'row.cnBaseCleared': '已回到内置 CN 网关。',
+  'row.diagCnBase': 'CN 网关',
+  'row.diagCnBaseDefault': '内置（copilot.tencent.com）',
+  // 卡片的刷新频率。五档固定值而不是自由输入：这个间隔决定插件的上游请求量。
+  'row.pollIntervalLead': '刷新频率',
+  'row.pollIntervalLabel': '刷新账号表',
+  'row.pollIntervalHint': '卡片多久重读一次积分与签到状态。每次刷新要为池内每个账号各读一次积分和一次签到状态，所以这一项决定插件的上游请求量。输入框的账号面板跟随同一个值，两处不会对同一个账号给出不同说法。下一次轮询即生效，不用保存。',
+  'row.pollIntervalAria': '账号表的刷新频率',
+  'row.pollInterval1m': '每 1 分钟',
+  'row.pollInterval5m': '每 5 分钟（默认）',
+  'row.pollInterval10m': '每 10 分钟',
+  'row.pollInterval30m': '每 30 分钟',
+  'row.pollInterval60m': '每 60 分钟',
   'row.sidebarPanelLabel': '在侧边栏显示 WorkBuddy',
   'row.sidebarPanelHint': '在 DSH 侧边栏加一个 WorkBuddy 行，点开就是这张卡片的整页版。默认关闭：这一行占的是所有插件共用的全局侧边栏座位，而「插件」页本来就能看到同样的内容。点一下即生效，不用保存；页面开着时关掉它，会直接回到对话。',
   // 本地 CLI 路由的三个快调旋钮：跑哪个模型、哪个推理档位、按什么顺序
@@ -1247,10 +1377,15 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.videoModelLabel': '按模式指定视频模型',
   'row.videoModelHint': '文生视频与图生视频各钉一个，选项只来自当前这一区自己的目录——模型 id 不跨区。调用时不填 model 就用这里钉的；什么都没钉就用该组第一个模型。钉住的模型如果目录里已经没有了，会安静地回落到第一个，而不是让这次生成失败。',
   'row.videoModelDefault': '默认（组内第一个）',
+  'row.imageModelLabel': '生图模型（水印）',
+  'row.imageModelHint': 'WorkBuddy 出图固定带「AI生成 WORKBUDD>」水印，上游没有关掉它的开关（issue #241）——唯一的等价做法是换模型：hunyuan-image-v3.0 出同样的图但不带水印。代价是单价约 11.1 积分/张（默认那条约 6），尺寸上限也小得多：边长 2048、总像素约 104 万，所以 1024x1536 会等比缩成 836x1254（比例不变，只是更小）。留在「默认」就是用便宜、带水印、尺寸档位全的那条。仅国内区有效。',
+  'row.imageModelDefault': '默认（组内第一个，带水印）',
+  'row.imageModelWatermarkFree': 'Hunyuan Image v3.0（无水印——约 11.1 积分/张，尺寸上限更小）',
   // 媒体模型清单。它回答的是「这一区到底能画什么」，唯一可信来源是该区账号
   // 自己的产品配置：目录里既没有价格也没有能力标志。其中「图像」那一半仍是
-  // 列表（每个图像 tag 组今天只有一个模型）；「视频」那一半可以在上面的选择器
-  // 里钉住，因为国内区现在每个视频 tag 组有两个模型。
+  // 列表（目录里每个图像 tag 组今天只有一个模型）；「视频」那一半可以在上面的选择器
+  // 里钉住，因为国内区现在每个视频 tag 组有两个模型。「选模型」是两处的共同做法：
+  // 国内区文生图还多一条目录之外的 v3.0（无水印但更贵，issue #241），视频则每组两条。
   'row.mediaModelsLabel': '本区可用的图像模型',
   'row.mediaModelsHint': '读自当前账号的产品配置。生图工具就按这里挑模型：不填图片走「文生图」那一组，填了图片走「图生图」那一组。「图像」那几行是只读的（想换就在调用工具时指定模型）；「视频」模型可以在上面的选择器里钉住。',
   'row.mediaModelsEmpty': '这一区的产品配置里没有图像或视频模型。',
@@ -1280,6 +1415,12 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   // 这一行讲「读数是什么」；下面 creditPositionHintInline 讲「选位置是什么意思」。
   // 一个控件一句说明。
   'row.showCreditsHintInline': '当前为本 tab 服务的那个账号的余额。点一下能看各账号明细，另外每 5 分钟自动刷新一次。',
+  // 「新模型」段（opt-IN，默认关闭）。措辞必须带住那个让「新」站得住的前提：
+  // 它是「本机首次见到」，不是「上游新上架」。全新安装时每个 id 都是首见，
+  // 所以这个开关默认关着，等有人主动要才开。
+  'row.showNewModels': '显示新出现的模型',
+  'row.showNewModelsHint': '在积分读数旁多加一段「· N 新模型」，并在模型选择器里给这些行标一个「新」。这里的「新」指**本机首次记到这个模型 id**，与上游何时上架无关。默认关闭：全新安装时整个目录都算「新」，那个数字说明不了任何事。',
+  'row.showNewModelsHintInline': '指本机首次见到，不是上游新上架。默认关闭——全新安装时整个目录都算新。',
   // 额度失败的补充（issue #63），渲染成**对话里的行内括号**——一句短话，没有对话框、
   // 没有按钮。插件**不再**占用宿主的 `shell.quota-notice` 链座位，所以这句不再由本插件
   // 拼在宿主句子后面（那次占用才是把无样式 span 留在 overlay 左上角的原因）；宿主自己画
@@ -1298,14 +1439,19 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'composer.credits': '积分',
   'composer.switchTo': '切换到 {account}',
   'composer.current': '当前选用',
+  // 只在悬停时出现，也是这个面板唯一说出「几点到期」的地方（issue #263）。
+  // 可见的那条提醒复用 `row.poolCreditSoon`——同一个事实、同一次测量，两处
+  // 措辞因此不会各自漂移；这里只补「什么时候」，而 5.20.22 明确把日期从
+  // 打印出来的行里撤掉了。
+  'composer.creditSoonHint': '最早到期：{time}',
   'composer.noAccounts': '该区域暂无账号',
   'composer.signedOut': '未登录',
-  // 面板里通往本插件自身设置的入口。措辞取短（「设置」而不是「WorkBuddy 设置」）：
+  // 面板里通往本插件自身页面的入口。措辞取短（「设置」而不是「WorkBuddy 设置」）：
   // 这个浮层只有约 250px 宽，头部还要放区域标题和一键测试，长标签会把标题挤成
   // 两行。面板本身就只属于这个插件，去处由 tooltip 说明，短词不丢信息。
   'composer.openSettings': '设置',
-  'composer.openSettingsHint': '打开本插件的设置页（账号、模型、各项开关）',
-  'composer.openSettingsFailed': '这台宿主没有通往插件设置页的入口',
+  'composer.openSettingsHint': '打开本插件的完整页面（账号、模型、各项开关）',
+  'composer.openSettingsFailed': '这台宿主没有通往插件页面的入口',
   // 头部的刷新按钮（在「设置」左侧）。按读者拿到的东西命名——这张表变成最新的
   // ——而不是按机制命名（机制是一批探测）。提示必须把机制说出来：「刷新」听起来
   // 是免费重读，而这个要花积分、要跑一分钟；让人意外掏钱的控件，比标签长一点的

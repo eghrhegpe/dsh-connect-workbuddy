@@ -75,6 +75,8 @@ import {
   WORKBUDDY_TRANSFER_PATH,
   WORKBUDDY_ACCOUNT_CREDITS_PATH,
   WORKBUDDY_USAGE_PATH,
+  WORKBUDDY_POLL_INTERVALS_MS,
+  WORKBUDDY_DEFAULT_POLL_INTERVAL_MS,
 } from './status-paths.ts'
 import type {
   WorkBuddyTransferExportAnswer,
@@ -211,6 +213,14 @@ export interface WorkBuddyStatusRouteOptions {
    */
   showCreditsInMainUi?(region: WorkBuddyRegion): boolean
   /**
+   * Whether the composer pill shows its "· N 新模型" segment (opt-IN).
+   *
+   * Optional, and ABSENT reads as OFF — the opposite of the two switches above,
+   * and deliberately so: this one is opt-in, so a Host too old to answer must
+   * not be read as consent. Same reasoning as `imageToolEnabled`.
+   */
+  showNewModelsInMainUi?(region: WorkBuddyRegion): boolean
+  /**
    * WHERE this region's credit readout sits (issue #62).
    *
    * Optional, and absent reads as `composer` — the only seat before the setting
@@ -242,6 +252,15 @@ export interface WorkBuddyStatusRouteOptions {
    */
   preferredVideoModels?(region: WorkBuddyRegion): Readonly<Record<string, string>>
   /**
+   * The text-to-image model this region generates with (issue #241), or `''`.
+   *
+   * Optional and absent-tolerant like the pickers above: a Host that cannot
+   * answer means "no choice", which is the pre-#241 behaviour. It must never
+   * read as the watermark-free model — that costs roughly twice as much per
+   * image, so a missing answer is not permission to spend more.
+   */
+  preferredImageModel?(region: WorkBuddyRegion): string
+  /**
    * Whether the OPTIONAL CodeBuddy CLI route is mounted (`codebuddy_ask` tool +
    * `/codebuddy` command).
    *
@@ -267,6 +286,18 @@ export interface WorkBuddyStatusRouteOptions {
    * stale `true` here would draw a row the Host does not honour.
    */
   sidebarPanelEnabled?(): boolean
+  /**
+   * How often the card should re-read this document, in milliseconds.
+   *
+   * Carried on the Host's answer rather than read from the browser's settings
+   * mirror, for the same measured reason as the two flags above: that mirror is
+   * stale for this namespace on the affected 0.1.7 deployments, and a stale
+   * interval would make the card poll at a cadence the Host never stored.
+   *
+   * Optional, and absent reads as the 5-minute default — which is what an older
+   * Host (and any build before the setting existed) should do.
+   */
+  pollIntervalMs?(): number
   /**
    * The model the OPTIONAL CodeBuddy CLI route runs on, or `''` for "the CLI's
    * own default".
@@ -299,6 +330,14 @@ export interface WorkBuddyStatusRouteOptions {
    * so a Host that cannot answer must not be read as consent.
    */
   dropForeignThinking?(): boolean
+  /**
+   * Whether the request path redacts EVERY historical thinking block (issue #213).
+   *
+   * Optional, absent reads as OFF for the same reason as the switch above: this
+   * removes text the model would otherwise see about its own earlier work, so a
+   * Host that cannot answer must not be read as consent.
+   */
+  dropAllThinking?(): boolean
   /**
    * What the LAST request had to drop, for the card's explanation of a turn that
    * arrived looking like working notes (issue #147).
@@ -352,10 +391,11 @@ export interface WorkBuddyStatusRouteOptions {
   /**
    * The region's next monthly quota refresh, when the upstream declares one.
    *
-   * Used ONLY to answer "when can I use this again" for an out-of-credit
-   * outcome, which is the one cooldown the service actually states: a monthly
-   * resource that resets at a known time. Every other limited outcome has no
-   * time from any source and must be reported as such.
+   * Recorded as upstream EVIDENCE beside an out-of-credit outcome, and nothing
+   * more. It is deliberately NOT a "when can I use this again" answer: check-in
+   * and top-ups replenish credits whenever they land, so this timestamp is a
+   * package fact rather than the earliest recovery, and the pool must not release
+   * the account when it passes (see `exclusionOf`).
    */
   quotaRefreshAtMs?(region: WorkBuddyRegion): number | undefined
   /**
@@ -438,6 +478,20 @@ export interface WorkBuddyStatusRouteOptions {
    * transfer section (an older bundle keeps rendering, minus the buttons).
    */
   transfer?: WorkBuddyTransferDeps
+  /**
+   * Authorities the deployer declared trusted for these routes (issue #261).
+   *
+   * A FUNCTION, not a value: the field lives in a volatile config slot, so the
+   * gate must read it at REQUEST time — sampling once at mount would leave a
+   * user who adds an authority behind a proxy with a card that stays 403 until a
+   * full plugin reload, the very reload every other volatile switch here avoids.
+   *
+   * OPTIONAL, and absent reads as "no grants", so a Host that predates the
+   * setting and the entire existing test suite keep the pre-#261 fence exactly.
+   * See `src/loopback.ts` for why the decision is made on the whole authority
+   * (port included) and why the same value drives BOTH the Host and Origin halves.
+   */
+  trustedHosts?(): readonly string[]
 }
 
 /**
@@ -730,6 +784,9 @@ const UPSTREAM_SWITCH_FIELDS: ReadonlySet<string> = new Set([
   // Issue #147: the transcript repair switch, driven from the card's reply
   // notice as well as its switch row.
   'dropForeignThinking',
+  // Issue #213: the reasoning redaction switch. Same channel as the repair above
+  // (one top-level boolean, no sibling fields to preserve).
+  'dropAllThinking',
   // 渠道门拒绝后自动续发（见 `src/channel-continue.ts`）。整块写入：它有三个
   // 字段，卡片只改 `enabled` 时也要把用户调过的上限与文本一起带上，否则一次
   // 布尔写会把它们擦回默认值（同 `sessionTitle` 的处置）。
@@ -738,6 +795,10 @@ const UPSTREAM_SWITCH_FIELDS: ReadonlySet<string> = new Set([
   // 字段；把它加进来是因为它决定一个 GLOBAL 座位（`sidebar.panellist` 行 +
   // `main` 页）存不存在，而这个决定只有用户能下。
   'sidebarPanel',
+  // 卡片的刷新频率。一个顶层数字，自己一条路径，没有需要保留的兄弟字段。
+  // 它决定插件的上游请求量（每次刷新按池内账号数各读一次积分与签到状态），
+  // 所以必须能由用户从卡片上改，而不是只能手改配置文件。
+  'pollIntervalMs',
 ])
 
 /** A non-null, non-array object: the only shape the slot merge applies to. */
@@ -783,30 +844,83 @@ function jsonPrivate(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload)
 }
 
-/** Request-body cap for the probe route: model ids only, never content. */
+/** Request-body cap for the PROBE route: model ids only, never content. */
 const PROBE_BODY_LIMIT = 64 * 1024
 
 /**
- * Read a small JSON request body.
+ * Request-body cap for routes that carry a FILE the user chose.
  *
- * Bounded, unlike the settings route's reader: this endpoint takes a list of
- * model ids and has no legitimate use for a large payload, so an oversized body
- * is refused rather than buffered.
+ * WHY THIS IS NOT `PROBE_BODY_LIMIT` (issue #229, second report). The transfer
+ * route takes the whole text of an account-export file, and those are not small:
+ * a single account from a sibling tool measured 108 KiB, because the file carries
+ * two raw upstream snapshots (`quota_raw` + `usage_raw`, ~59 KiB together) that
+ * this plugin never reads. One account already exceeded the probe's 64 KiB, so a
+ * perfectly valid import failed — with the *worst possible* error message (the
+ * socket was destroyed, so the browser reported `Failed to fetch`).
+ *
+ * The number matches the chat route's limit for the same reason: a cap exists to
+ * stop unbounded buffering, not to express an opinion about how big a user's
+ * export file is allowed to be.
  */
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const TRANSFER_BODY_LIMIT = 64 * 1024 * 1024
+
+/**
+ * Raised when a request body exceeds its route's cap.
+ *
+ * A CLASS, not a message, so the caller can answer 413 instead of 500: the
+ * protocol says the client sent too much, and a 500 would send the reader
+ * looking for a server-side fault that does not exist. Same reasoning (and the
+ * same shape) as `RequestBodyTooLargeError` in `shim.ts`.
+ */
+export class JsonBodyTooLargeError extends Error {
+  constructor(readonly limitBytes: number) {
+    super('request body too large (limit ' + String(limitBytes) + ' bytes)')
+    this.name = 'JsonBodyTooLargeError'
+  }
+}
+
+/**
+ * Read a JSON object request body, bounded.
+ *
+ * AN OVER-LIMIT BODY IS STOPPED, NOT DESTROYED (issue #229). This used to call
+ * `req.destroy()`, which tears down the SOCKET — so the error response could
+ * never reach the client, and the browser reported a bare `Failed to fetch`.
+ * The user then had no way to learn that the file was merely too large. The
+ * chat route fixed exactly this in #174 ("the 413 can never reach the client
+ * ... it saw a reset connection instead of an answer"); this reader was left
+ * behind, and because the transfer route is the one route that takes a FILE, it
+ * is the place the flaw actually bit. So the stream is paused and its listeners
+ * dropped, the response still goes out, and the caller answers 413.
+ *
+ * @param req - The request to read.
+ * @param limitBytes - The route's cap; defaults to the probe's small limit.
+ */
+function readJsonBody(
+  req: IncomingMessage,
+  limitBytes: number = PROBE_BODY_LIMIT,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
+    let settled = false
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       size += chunk.length
-      if (size > PROBE_BODY_LIMIT) {
-        reject(new Error('request body too large'))
-        req.destroy()
+      if (size > limitBytes) {
+        settled = true
+        // Drop what was buffered before answering: holding a partial multi-MB
+        // body while writing a one-line error is pure waste.
+        chunks.length = 0
+        req.removeAllListeners('data')
+        req.removeAllListeners('end')
+        req.pause()
+        reject(new JsonBodyTooLargeError(limitBytes))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (settled) return
       try {
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -828,7 +942,7 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
  * Origin alone is not enough. It answers "did a foreign page cause this?", but a
  * DNS-rebinding attack arrives with the attacker's domain in `Host` and no
  * useful Origin, so the Host check is what drops it — and until this function
- * existed, all thirteen routes below (ten POST, three GET) had only the Origin
+ * existed, all of the routes below had only the Origin
  * half while the shim's chat route had both. The asymmetry was invisible per-file.
  *
  * Both halves are cheap and NEITHER IS AUTHENTICATION. A local process — or any
@@ -851,13 +965,24 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
  * Absent Host is refused: HTTP/1.1 requires it, and its absence on a
  * credit-spending surface is not worth the benefit of the doubt. Absent Origin
  * passes, because that is the shape of the plugin's own fetch and of curl.
+ *
+ * `trustedHosts` (issue #261) is a THIRD, opt-in input, and it changes none of
+ * the above: it is still a forgeable header decision, not authentication. It only
+ * admits a Host/Origin authority the deployer declared, which is what a reverse
+ * proxy needs (the harness binds loopback, so `localAddress` is always 127.0.0.1
+ * and the browser's public authority could never match it). The same getter is
+ * passed to BOTH halves so a request cannot be half-trusted. See `loopback.ts`.
  */
-function requireLoopback(req: IncomingMessage, res: ServerResponse): boolean {
-  if (!hostMatchesListener(req.headers.host, req.socket?.localAddress)) {
+function requireLoopback(req: IncomingMessage, res: ServerResponse, deps: WorkBuddyStatusRouteOptions): boolean {
+  // Read the trust list ONCE per decision, from the volatile config getter, so
+  // Host and Origin can never be judged against different lists within one
+  // request. Omitting deps / the getter leaves the pre-#261 fence (empty list).
+  const trustedHosts = deps.trustedHosts
+  if (!hostMatchesListener(req.headers.host, req.socket?.localAddress, trustedHosts)) {
     json(res, 403, { error: 'host-not-trusted' })
     return false
   }
-  if (!originIsLoopback(req.headers.origin, req.socket?.localAddress)) {
+  if (!originIsLoopback(req.headers.origin, req.socket?.localAddress, trustedHosts)) {
     json(res, 403, { error: 'origin-not-trusted' })
     return false
   }
@@ -1034,6 +1159,13 @@ function volatileFlagOf(field: string): boolean {
  * carries NO `credits` field rather than `0`, so the panel renders "—" instead
  * of telling the user they are out of credits.
  *
+ * Each row also carries how much of that balance lapses within three days
+ * (issue #263). This route is the only place the panel can learn it: the pool
+ * block covers pool MEMBERS only, and an account outside the pool is exactly
+ * the one whose expiring credits would otherwise go unmentioned. The whole
+ * answer is kept rather than just `total` for that reason — the expiry split is
+ * already computed by the same read, so forwarding it costs no extra call.
+ *
  * Failures are contained per account: one dead credential must not blank the
  * table for the accounts that are fine.
  */
@@ -1048,15 +1180,21 @@ export async function workBuddyAccountCredits(
   const exclusions = await deps.accountExclusions?.(region).catch(() => undefined) ?? {}
   return Promise.all(accounts.map(async account => {
     const credential = await store.credentialFor(account.id).catch(() => undefined)
-    const credits = credential === undefined
+    const answer = credential === undefined
       ? undefined
-      : await deps.client.fetchCredits(credential).then(answer => answer.total).catch(() => undefined)
+      : await deps.client.fetchCredits(credential).catch(() => undefined)
     const excludedBy = exclusions[account.id]
     return {
       id: account.id,
       accountName: account.accountName,
       selected: account.selected,
-      ...credits === undefined ? {} : { credits },
+      ...answer === undefined ? {} : { credits: answer.total },
+      // Both fields are optional on the document shape, so they are spread
+      // conditionally (`exactOptionalPropertyTypes`). `expiringSoon` rides
+      // along with the balance and never without it: a lapse figure with no
+      // balance beside it would read as a claim about an unmeasured account.
+      ...answer === undefined ? {} : { expiringSoon: answer.expiringSoon },
+      ...answer?.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: answer.nearestExpiryMs },
       ...excludedBy === undefined ? {} : { excludedBy },
     }
   }))
@@ -1162,6 +1300,9 @@ export async function workBuddyWebStatus(
   // after a successful write — the switch looked impossible to turn off
   // ("关闭不了"). Absent means ON, matching the schema's `default(true)`.
   const showCreditsInMainUi = deps.showCreditsInMainUi?.(region) ?? true
+  // `?? false`, unlike the line above: showing "N new models" is a claim the
+  // user has to opt into, so an older Host that cannot answer is not consent.
+  const showNewModelsInMainUi = deps.showNewModelsInMainUi?.(region) ?? false
   const creditPosition = deps.creditPosition?.(region) ?? 'composer'
   // `?? false`, unlike the two above: the image tool lets the MODEL spend,
   // so an older Host that cannot answer must not be read as consent.
@@ -1170,6 +1311,7 @@ export async function workBuddyWebStatus(
   // Absent reads as "nothing pinned", never as a made-up id: the picker then
   // shows its default row, which is exactly what the tool would do anyway.
   const preferredVideoModels = deps.preferredVideoModels?.(region) ?? {}
+  const preferredImageModel = deps.preferredImageModel?.(region) ?? ''
   // GLOBAL, read once per answer and repeated on each region: the card polls one
   // region at a time, so the switch has to be present on whichever tab is open.
   // `=== true` for the same reason as `imageToolEnabled`: absent is not consent.
@@ -1178,6 +1320,20 @@ export async function workBuddyWebStatus(
   // claims a sidebar seat every bundle shares, so an absent answer (an older
   // Host that cannot answer) must never read as "the user asked for this".
   const sidebarPanelEnabled = deps.sidebarPanelEnabled?.() === true
+  /**
+   * The card's refresh cadence, resolved once per document.
+   *
+   * Coerced against the offered set here as well as on the Host: this value
+   * drives `setInterval`, and an unrecognized number (an older Host, a
+   * hand-edited profile) must degrade to the default rather than to something
+   * like `0`, which would poll continuously.
+   */
+  const pollIntervalMs = (() => {
+    const raw = deps.pollIntervalMs?.()
+    return typeof raw === 'number' && WORKBUDDY_POLL_INTERVALS_MS.includes(raw)
+      ? raw
+      : WORKBUDDY_DEFAULT_POLL_INTERVAL_MS
+  })()
   // The route's three quick-adjust pins. Absent reads as `''` (the CLI's own
   // default), never as a made-up value: an older Host without the deps simply
   // cannot answer, and the card's pickers then fall back to the settings
@@ -1205,7 +1361,7 @@ export async function workBuddyWebStatus(
     // is only reachable when a sign-in landed between the two calls. A
     // credential just appeared: there is nothing to diagnose, and a list of
     // failed probe paths would contradict what the user is looking at.
-    return { status: 'signed-out', accounts: [], selectionExplicit, enabled, showCreditsInMainUi, imageToolEnabled, videoToolEnabled, preferredVideoModels, cliBridgeEnabled, sidebarPanelEnabled, cliBridgeModel, cliBridgeEffort, cliBridgeRegionOrder, busyLevels }
+    return { status: 'signed-out', accounts: [], selectionExplicit, enabled, showCreditsInMainUi, showNewModelsInMainUi, imageToolEnabled, videoToolEnabled, preferredVideoModels, preferredImageModel, cliBridgeEnabled, sidebarPanelEnabled, pollIntervalMs, cliBridgeModel, cliBridgeEffort, cliBridgeRegionOrder, busyLevels }
   }
   let credential
   try {
@@ -1236,12 +1392,15 @@ export async function workBuddyWebStatus(
       selectionExplicit,
       enabled,
       showCreditsInMainUi,
+    showNewModelsInMainUi,
       creditPosition,
       imageToolEnabled,
       videoToolEnabled,
       preferredVideoModels,
+      preferredImageModel,
       cliBridgeEnabled,
       sidebarPanelEnabled,
+      pollIntervalMs,
       cliBridgeModel,
       cliBridgeEffort,
       cliBridgeRegionOrder,
@@ -1279,8 +1438,10 @@ export async function workBuddyWebStatus(
     imageToolEnabled,
     videoToolEnabled,
     preferredVideoModels,
+    preferredImageModel,
     cliBridgeEnabled,
     sidebarPanelEnabled,
+    pollIntervalMs,
     cliBridgeModel,
     cliBridgeEffort,
     cliBridgeRegionOrder,
@@ -1620,292 +1781,227 @@ function requestRegion(req: IncomingMessage, res: ServerResponse): WorkBuddyRegi
  */
 export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatusRouteOptions): void {
   ctx.effect(() => {
-    const disposeUsage = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_USAGE_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'GET') {
-          json(res, 405, { error: 'method not allowed' })
-          return
-        }
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        // `detail=fast` is the card's first paint (issue #77): local state only,
-        // so the account list appears in one round trip no matter how slowly a
-        // billing endpoint answers. Absent or unrecognized means the full
-        // document, which is what every earlier caller gets.
-        const detail = fastDetailOf(req.url ?? '') ? 'fast' : 'full'
-        try {
-          json(res, 200, await workBuddyWebStatus(deps, region, { detail }))
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
-    })
-    const disposeAccountCredits = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_ACCOUNT_CREDITS_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          json(res, 200, { accounts: await workBuddyAccountCredits(deps, region) })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
-    })
-    const disposeAccounts = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_ACCOUNTS_REFRESH_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          const store = deps.store(region)
-          // A MANUAL scan is the user asking what this machine currently has,
-          // so it also clears the accounts they removed earlier. Those removals
-          // exist to survive the AUTOMATIC poll (a hidden desktop account must
-          // not pop back a minute later); this button is the explicit way back,
-          // and without it a removed desktop account could never return.
-          //
-          // The answer is VERIFIED, not assumed, and travels to the card: on
-          // Windows a locked file can defeat both the unlink and the rewrite
-          // (see `clearDismissals`), and silently returning a still-hidden list
-          // would leave the user pressing a button that reports success while
-          // the account they want back stays invisible.
-          const dismissalsCleared = await store.clearDismissals()
-          const accounts = await store.accounts()
-          deps.regionUsable?.(region, accounts.length > 0)
-          json(res, 200, { accounts: accounts.map(toWebAccount), dismissalsCleared })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
-    })
-    const disposeCheckin = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_CHECKIN_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          const credential = await deps.store(region).resolve()
-          const current = await deps.client.fetchCheckinStatus(credential)
-          if (!current.active) return json(res, 409, { error: 'check-in activity is not active' })
-          if (current.todayCheckedIn) return json(res, 200, { alreadyCheckedIn: true, checkin: current })
-          const claim = await deps.client.claimDailyCheckin(credential)
-          const checkin = await deps.client.fetchCheckinStatus(credential)
-          json(res, 200, { alreadyCheckedIn: false, claim, checkin })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
-    })
-    const disposeBenefitClaim = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_BENEFIT_CLAIM_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        // A credit grant on a real account. Same guards as check-in (write +
-        // loopback), and it requires an explicit account because the click is
-        // always made ROW BY ROW in the card: there is no batch action, so no
-        // request can spend six accounts' entitlements in one call.
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-        const accountId = url.searchParams.get(WORKBUDDY_POOL_ACCOUNT_PARAM)
-        const kind = url.searchParams.get('kind')
-        if (accountId === null || accountId === '') {
-          return json(res, 400, { error: 'accountId is required' })
-        }
-        if (kind !== 'compensation' && kind !== 'gift') {
-          return json(res, 400, { error: 'kind must be compensation or gift' })
-        }
-        try {
-          // Resolve the credential for THIS account, not the signed-in default:
-          // a claim must never be redirected onto whichever account the pool
-          // happens to prefer at that moment.
-          const credential = await deps.store(region).credentialFor(accountId)
-          if (credential === undefined) return json(res, 404, { error: 'no credential for this account' })
-          // The upstream's READ endpoints advertise campaigns to enterprise
-          // members even though every WRITE answers `10001 企业账号不支持该操作`.
-          // Refuse here so the card cannot turn a known-unsupportable click into
-          // an opaque upstream 500 (issue #129).
-          if (credential.enterpriseId !== undefined && credential.enterpriseId !== '') {
-            return json(res, 409, { error: 'enterprise-account-unsupported' })
+    /**
+     * 注册时自动收好 disposer。曾经每个路由 `const disposeX = register(...)`，再
+     * 在末尾手写 16 行 `disposeX()`——`benefit/claim` 漏了一行（issue #86），热重载
+     * 时宿主因重复注册同路径而抛错，后面的路由全部注册不上，卡片半数按钮答 405。
+     * 收成一个数组后，「新加路由忘了加卸载」这一类错误不可能再发生。
+     */
+    const disposers: (() => void)[] = []
+    const route = (entry: Parameters<typeof ctx.webServer.register>[0]): void => {
+      disposers.push(ctx.webServer.register(entry))
+    }
+
+    /**
+     * 路由骨架：方法闸 → loopback → 可选前置条件 → 区域 → try/catch → 500。
+     *
+     * 这几道闸原先在每个 handler 里各抄一遍（16 处 `requireLoopback`、16 处
+     * `405`、22 处 `500`）。抄漏一道不会有任何编译错误，却是一个真实的
+     * DNS-rebinding 或跨区泄漏面——见 `requireLoopback` 自己的注释。收进这里
+     * 之后，handler 只写业务，也不可能漏闸。
+     *
+     * `ready` 在区域解析**之前**跑：`models` / `media` 这类路由要先答「宿主没有
+     * 这项能力」的 503，再谈区域；反过来会让一个缺区域参数的请求先拿到 400。
+     */
+    function raw(
+      spec: { path: string, method: 'GET' | 'POST', ready?: (res: ServerResponse) => boolean },
+      run: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+    ): void {
+      route({
+        kind: 'exact',
+        path: spec.path,
+        handler: async (req: IncomingMessage, res: ServerResponse) => {
+          if (req.method !== spec.method) return json(res, 405, { error: 'method not allowed' })
+          if (!requireLoopback(req, res, deps)) return
+          if (spec.ready !== undefined && !spec.ready(res)) return
+          try {
+            await run(req, res)
+          } catch (error: unknown) {
+            json(res, 500, { error: safeMessage(error) })
           }
-          // Re-read before writing. The status is read first so a stale card
-          // cannot cause a pointless call, and so this route states the same
-          // rule the card renders: claimable means inside the window and not yet
-          // taken. The upstream rejects a second claim, but asking it anyway
-          // makes an already-claimed row look like an upstream fault.
-          const current = await deps.client.fetchBenefits(credential)
-          const target = current.find(benefit => benefit.kind === kind)
-          if (target === undefined) return json(res, 404, { error: 'benefit not available on this account' })
-          if (target.claimed) return json(res, 409, { error: 'benefit already claimed', benefit: target })
-          if (!target.active) return json(res, 409, { error: 'benefit activity is not active', benefit: target })
-          await deps.client.claimBenefit(credential, kind)
-          // Drop the cached reading BEFORE answering, so the status read the card
-          // fires next is live rather than a 30-minute-old snapshot. Ordering is
-          // the point: the client awaits its refresh, so by the time the pill is
-          // re-rendered this account's cache entry is already gone. Skipping this
-          // is what left 领取 on screen after a SUCCESSFUL claim (issue #79).
-          deps.pool?.invalidateBenefit?.(region, accountId)
-          // Answer with what the gateway says NOW, not with an assumption. The
-          // card repaints from this reading, so a claim that did nothing still
-          // cannot leave a 待领取 line behind.
-          const after = await deps.client.fetchBenefits(credential)
-          json(res, 200, { claimed: true, benefit: after.find(benefit => benefit.kind === kind) ?? target })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+        },
+      })
+    }
+
+    /**
+     * 带区域参数的路由：区域解析在 try 之外，与原来的顺序一致。
+     * 不带区域参数的路由直接调 `raw`——区域参数会让 `requestRegion` 把一个
+     * 合法读答成 400（`cli-live` 就是这种）。
+     */
+    function endpointRegion(
+      spec: { path: string, method: 'GET' | 'POST', ready?: (res: ServerResponse) => boolean },
+      handle: (req: IncomingMessage, res: ServerResponse, region: WorkBuddyRegion) => Promise<void> | void,
+    ): void {
+      raw(spec, (req, res) => {
+        const region = requestRegion(req, res)
+        if (region === undefined) return
+        return handle(req, res, region)
+      })
+    }
+    endpointRegion({ path: WORKBUDDY_USAGE_PATH, method: 'GET' }, async (req, res, region) => {
+      // `detail=fast` is the card's first paint: local state only, so the account
+      // list appears in one round trip no matter how slowly billing answers.
+      const detail = fastDetailOf(req.url ?? '') ? 'fast' : 'full'
+      json(res, 200, await workBuddyWebStatus(deps, region, { detail }))
     })
-    const disposeRefresh = ctx.webServer.register({
-      kind: 'exact',
+    endpointRegion({ path: WORKBUDDY_ACCOUNT_CREDITS_PATH, method: 'GET' }, async (_req, res, region) => {
+      json(res, 200, { accounts: await workBuddyAccountCredits(deps, region) })
+    })
+    endpointRegion({ path: WORKBUDDY_ACCOUNTS_REFRESH_PATH, method: 'POST' }, async (_req, res, region) => {
+      const store = deps.store(region)
+      // A MANUAL scan is the user asking what this machine currently has, so it
+      // also clears the accounts they removed earlier (those removals exist to
+      // survive the AUTOMATIC poll). The answer is VERIFIED, not assumed: on
+      // Windows a locked file can defeat both unlink and rewrite, and reporting
+      // success while a still-hidden account stays invisible is the failure
+      // this flag exists to prevent.
+      const dismissalsCleared = await store.clearDismissals()
+      const accounts = await store.accounts()
+      deps.regionUsable?.(region, accounts.length > 0)
+      json(res, 200, { accounts: accounts.map(toWebAccount), dismissalsCleared })
+    })
+    endpointRegion({ path: WORKBUDDY_CHECKIN_PATH, method: 'POST' }, async (_req, res, region) => {
+      const credential = await deps.store(region).resolve()
+      const current = await deps.client.fetchCheckinStatus(credential)
+      if (!current.active) return json(res, 409, { error: 'check-in activity is not active' })
+      if (current.todayCheckedIn) return json(res, 200, { alreadyCheckedIn: true, checkin: current })
+      const claim = await deps.client.claimDailyCheckin(credential)
+      const checkin = await deps.client.fetchCheckinStatus(credential)
+      json(res, 200, { alreadyCheckedIn: false, claim, checkin })
+    })
+    endpointRegion({ path: WORKBUDDY_BENEFIT_CLAIM_PATH, method: 'POST' }, async (req, res, region) => {
+      // A credit grant on a real account. It requires an explicit account because
+      // the click is always ROW BY ROW in the card: no batch action exists, so no
+      // request can spend six accounts' entitlements in one call.
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const accountId = url.searchParams.get(WORKBUDDY_POOL_ACCOUNT_PARAM)
+      const kind = url.searchParams.get('kind')
+      if (accountId === null || accountId === '') {
+        return json(res, 400, { error: 'accountId is required' })
+      }
+      if (kind !== 'compensation' && kind !== 'gift') {
+        return json(res, 400, { error: 'kind must be compensation or gift' })
+      }
+      // Resolve the credential for THIS account, not the signed-in default: a
+      // claim must never be redirected onto whichever account the pool prefers.
+      const credential = await deps.store(region).credentialFor(accountId)
+      if (credential === undefined) return json(res, 404, { error: 'no credential for this account' })
+      // Upstream READ endpoints advertise campaigns to enterprise members even
+      // though every WRITE answers `10001 企业账号不支持该操作`. Refuse here so a
+      // known-unsupportable click cannot become an opaque upstream 500.
+      if (credential.enterpriseId !== undefined && credential.enterpriseId !== '') {
+        return json(res, 409, { error: 'enterprise-account-unsupported' })
+      }
+      // Re-read before writing: claimable means inside the window and not yet
+      // taken. Asking upstream anyway would make an already-claimed row look
+      // like an upstream fault.
+      const current = await deps.client.fetchBenefits(credential)
+      const target = current.find(benefit => benefit.kind === kind)
+      if (target === undefined) return json(res, 404, { error: 'benefit not available on this account' })
+      if (target.claimed) return json(res, 409, { error: 'benefit already claimed', benefit: target })
+      if (!target.active) return json(res, 409, { error: 'benefit activity is not active', benefit: target })
+      await deps.client.claimBenefit(credential, kind)
+      // Drop the cached reading BEFORE answering so the status read the card
+      // fires next is live; skipping this left 领取 on screen after a SUCCESSFUL
+      // claim.
+      deps.pool?.invalidateBenefit?.(region, accountId)
+      // Answer with what the gateway says NOW, not with an assumption.
+      const after = await deps.client.fetchBenefits(credential)
+      json(res, 200, { claimed: true, benefit: after.find(benefit => benefit.kind === kind) ?? target })
+    })
+    endpointRegion({
       path: WORKBUDDY_MODELS_REFRESH_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        if (deps.discoverModels === undefined) return json(res, 503, { error: 'model refresh unavailable' })
-        // A refresh that cannot be RECORDED is not a refresh (issue #214). The
-        // route used to answer with the fresh rows and drop them, so one press
-        // produced two answers on one host — this route said `glm-5.3` x0.69
-        // while `/usage` and the settings file kept saying x0.79. Refuse up
-        // front instead of returning a number nothing will remember: the card
-        // paints its draft from this answer, and a 200 would make the list look
-        // refreshed while the priced document stayed stale.
-        if (deps.persistModels === undefined) return json(res, 503, { error: 'model refresh cannot be persisted' })
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          const models = await deps.discoverModels(region)
-          // Persist BEFORE answering. The write is what the caller's next read
-          // depends on, and a failure must surface as a failure: an answer that
-          // arrives ahead of a write that then breaks is the exact
-          // "button does nothing" report this fixes, only harder to see.
-          //
-          // Only the DIRECTORY is written (`persistModels` owns the merge). The
-          // user's selection is the card's draft until they press Save; see the
-          // dependency's own note.
-          await deps.persistModels(region, models)
-          // The refreshed catalog belongs to the requested region, so its
-          // context budgets come from that same region's slot.
-          json(res, 200, { models: models.map(model => toWebModel(model, deps.contextBudgets(region))) })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+      method: 'POST',
+      // A refresh that cannot be RECORDED is not a refresh: the route used to
+      // answer with fresh rows and drop them, so one press produced two answers
+      // on one host. Refuse up front rather than return a number nothing will
+      // remember — a 200 would make the list look refreshed while the priced
+      // document stayed stale.
+      ready: res => deps.discoverModels === undefined
+        ? (json(res, 503, { error: 'model refresh unavailable' }), false)
+        : deps.persistModels === undefined
+          ? (json(res, 503, { error: 'model refresh cannot be persisted' }), false)
+          : true,
+    }, async (_req, res, region) => {
+      const models = await deps.discoverModels!(region)
+      // Persist BEFORE answering: the write is what the caller's next read
+      // depends on, and a failure must surface as a failure. Only the DIRECTORY
+      // is written (`persistModels` owns the merge); the user's selection is the
+      // card's draft until they press Save.
+      await deps.persistModels!(region, models)
+      json(res, 200, { models: models.map(model => toWebModel(model, deps.contextBudgets(region))) })
     })
-    const disposeMediaModels = ctx.webServer.register({
-      kind: 'exact',
+    endpointRegion({
       path: WORKBUDDY_MEDIA_MODELS_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        if (deps.mediaModels === undefined) return json(res, 503, { error: 'media model list unavailable' })
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          // Read-only and free, but still behind POST + loopback like every
-          // other route: it takes a region and answers with what that account's
-          // product configuration publishes, which is account-scoped data.
-          // An empty list is a legitimate answer (a gateway that publishes no
-          // media model), not an error — the card renders it as such.
-          // `refresh=1` bypasses the Host's 5-minute cache. The card's list is
-          // read-only, but a user who just enabled an image model upstream must
-          // not have to wait out a TTL to see it.
-          const refresh = new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1'
-          const models = await deps.mediaModels(region, { refresh })
-          json(res, 200, {
-            models: models.map(model => ({ id: model.id, name: model.name, tags: [...model.tags] })),
-          })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+      method: 'POST',
+      ready: res => deps.mediaModels !== undefined
+        ? true
+        : (json(res, 503, { error: 'media model list unavailable' }), false),
+    }, async (req, res, region) => {
+      // Read-only and free, but still behind POST + loopback: it answers with
+      // what that account's product configuration publishes (account-scoped
+      // data). An empty list is a legitimate answer, not an error.
+      // `refresh=1` bypasses the Host's 5-minute cache.
+      const refresh = new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1'
+      const models = await deps.mediaModels!(region, { refresh })
+      json(res, 200, {
+        models: models.map(model => ({ id: model.id, name: model.name, tags: [...model.tags] })),
+      })
     })
-    const disposeProbe = ctx.webServer.register({
-      kind: 'exact',
+    endpointRegion({
       path: WORKBUDDY_PROBE_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        if (deps.probeModels === undefined) return json(res, 503, { error: 'model probe unavailable' })
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          const body = await readJsonBody(req) as { modelIds?: unknown }
-          const modelIds = Array.isArray(body.modelIds)
-            ? body.modelIds.filter((id): id is string => typeof id === 'string' && id !== '')
-            : []
-          // An empty list is a client bug, not "nothing to report": answering an
-          // empty success would let the card render a finished batch that never
-          // ran. Refuse it so the failure is visible.
-          if (modelIds.length === 0) return json(res, 400, { error: 'modelIds must be a non-empty array of strings' })
-          // Every probe now sends a real-volume request, which costs real credits
-          // (measured `credit: 0.72` each). The card drives one model per click,
-          // so a request naming more than one is NOT the card — and refusing it
-          // is what keeps a stale bundle or a hand-rolled client from turning a
-          // button into a spend loop over a whole roster.
-          if (modelIds.length > 1) {
-            return json(res, 400, { error: 'a probe accepts exactly one model' })
-          }
-          // Still sequential: a probe exists to discover rate limits, and firing
-          // requests at once is the surest way to create one.
-          const results: WorkBuddyWebProbeResult[] = []
-          for (const modelId of modelIds) {
-            results.push(...await deps.probeModels(region, [modelId]))
-          }
-          json(res, 200, { results })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+      method: 'POST',
+      ready: res => deps.probeModels !== undefined
+        ? true
+        : (json(res, 503, { error: 'model probe unavailable' }), false),
+    }, async (req, res, region) => {
+      const body = await readJsonBody(req) as { modelIds?: unknown }
+      const modelIds = Array.isArray(body.modelIds)
+        ? body.modelIds.filter((id): id is string => typeof id === 'string' && id !== '')
+        : []
+      // An empty list is a client bug, not "nothing to report": an empty success
+      // would let the card render a finished batch that never ran.
+      if (modelIds.length === 0) return json(res, 400, { error: 'modelIds must be a non-empty array of strings' })
+      // Every probe sends a real-volume request and costs real credits. The card
+      // drives one model per click, so a multi-model request is NOT the card;
+      // refusing it keeps a stale bundle from turning a button into a spend loop.
+      if (modelIds.length > 1) {
+        return json(res, 400, { error: 'a probe accepts exactly one model' })
+      }
+      // Still sequential: a probe exists to discover rate limits, and firing
+      // requests at once is the surest way to create one.
+      const results: WorkBuddyWebProbeResult[] = []
+      for (const modelId of modelIds) {
+        results.push(...await deps.probeModels!(region, [modelId]))
+      }
+      json(res, 200, { results })
     })
-    const disposeTps = ctx.webServer.register({
-      kind: 'exact',
+    endpointRegion({
       path: WORKBUDDY_TPS_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        if (deps.measureTps === undefined) return json(res, 503, { error: 'tps measurement unavailable' })
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        try {
-          const body = await readJsonBody(req) as { modelIds?: unknown }
-          const modelIds = Array.isArray(body.modelIds)
-            ? body.modelIds.filter((id): id is string => typeof id === 'string' && id !== '')
-            : []
-          if (modelIds.length === 0) return json(res, 400, { error: 'modelIds must be a non-empty array of strings' })
-          // One model per request, for the same reason the probe route enforces
-          // it: a speed run is THREE real requests, and a batch routed through
-          // one call would turn a stale bundle into an unaccounted spend over a
-          // whole roster. The card's sweep loop lives on the client side.
-          if (modelIds.length > 1) {
-            return json(res, 400, { error: 'a tps measurement accepts exactly one model' })
-          }
-          const results: WorkBuddyWebTpsResult[] = []
-          for (const modelId of modelIds) {
-            results.push(...await deps.measureTps(region, [modelId]))
-          }
-          const answer: WorkBuddyWebTpsAnswer = { results }
-          json(res, 200, answer)
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+      method: 'POST',
+      ready: res => deps.measureTps !== undefined
+        ? true
+        : (json(res, 503, { error: 'tps measurement unavailable' }), false),
+    }, async (req, res, region) => {
+      const body = await readJsonBody(req) as { modelIds?: unknown }
+      const modelIds = Array.isArray(body.modelIds)
+        ? body.modelIds.filter((id): id is string => typeof id === 'string' && id !== '')
+        : []
+      if (modelIds.length === 0) return json(res, 400, { error: 'modelIds must be a non-empty array of strings' })
+      // One model per request, for the same reason the probe route enforces it:
+      // a speed run is THREE real requests, and a batch through one call would
+      // turn a stale bundle into an unaccounted spend over a whole roster.
+      if (modelIds.length > 1) {
+        return json(res, 400, { error: 'a tps measurement accepts exactly one model' })
+      }
+      const results: WorkBuddyWebTpsResult[] = []
+      for (const modelId of modelIds) {
+        results.push(...await deps.measureTps!(region, [modelId]))
+      }
+      const answer: WorkBuddyWebTpsAnswer = { results }
+      json(res, 200, answer)
     })
-    const disposePool = ctx.webServer.register({
+    route({
       kind: 'exact',
       path: WORKBUDDY_POOL_PATH,
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -1913,7 +2009,7 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
         // account, and a test spends real credits. So POST + loopback, the same
         // guards the card's other mutations carry.
         if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
+        if (!requireLoopback(req, res, deps)) return
         const region = requestRegion(req, res)
         if (region === undefined) return
         const action = poolActionOf(req.url ?? '/')
@@ -2099,12 +2195,12 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
         }
       },
     })
-    const disposeDiagWrite = ctx.webServer.register({
+    route({
       kind: 'exact',
       path: '/plugins/dsh-connect-workbuddy/__save',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
+        if (!requireLoopback(req, res, deps)) return
         // Host-side save path: on DSH 0.1.7 the browser-side ConfigForm never
         // delivered a write on this deployment while the Host-side mutate is
         // proven healthy by direct probe, so the card saves through this
@@ -2135,7 +2231,7 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
           // the CLI route off must not look like it reset them.
           if (field !== 'regions' && field !== 'accounts' && field !== 'cliBridge'
             && !(typeof field === 'string' && UPSTREAM_SWITCH_FIELDS.has(field))) {
-            return json(res, 400, { error: 'field must be regions, accounts, cliBridge, usageIdentity, keepPromptLast, extraInjectedPrefixes, sessionTitle, dropForeignThinking, channelRejectContinue or sidebarPanel' })
+            return json(res, 400, { error: 'field must be regions, accounts, cliBridge, usageIdentity, keepPromptLast, extraInjectedPrefixes, sessionTitle, dropForeignThinking, dropAllThinking, channelRejectContinue or sidebarPanel' })
           }
           const rows = settings.describe()
           const row = rows.find((r: any) => String(r.ns).includes('workbuddy'))
@@ -2267,40 +2363,28 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
         }
       },
     })
-    const disposeOAuth = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_OAUTH_PATH,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        // Both steps mutate session state (start) or the vault (poll), so the
-        // same write guards as the pool route apply.
-        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        const region = requestRegion(req, res)
-        if (region === undefined) return
-        const action = oauthActionOf(req.url ?? '/')
-        if (action === undefined) {
-          return json(res, 400, { error: 'action must be start or poll' })
-        }
-        const oauth = deps.oauth
-        if (oauth === undefined) {
-          return json(res, 503, { reason: 'oauth-unavailable', error: 'OAuth sign-in is not available in this build' })
-        }
-        try {
-          if (action === 'start') {
-            json(res, 200, await oauth.start(region))
-            return
-          }
-          const body = await readJsonBody(req) as { loginId?: unknown }
-          if (typeof body.loginId !== 'string' || body.loginId === '') {
-            return json(res, 400, { error: 'loginId must be a non-empty string' })
-          }
-          json(res, 200, await oauth.poll(region, body.loginId))
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+    endpointRegion({ path: WORKBUDDY_OAUTH_PATH, method: 'POST' }, async (req, res, region) => {
+      // Both steps mutate session state (start) or the vault (poll), so they
+      // carry the same write guards as every other mutation.
+      const action = oauthActionOf(req.url ?? '/')
+      if (action === undefined) {
+        return json(res, 400, { error: 'action must be start or poll' })
+      }
+      const oauth = deps.oauth
+      if (oauth === undefined) {
+        return json(res, 503, { reason: 'oauth-unavailable', error: 'OAuth sign-in is not available in this build' })
+      }
+      if (action === 'start') {
+        json(res, 200, await oauth.start(region))
+        return
+      }
+      const body = await readJsonBody(req) as { loginId?: unknown }
+      if (typeof body.loginId !== 'string' || body.loginId === '') {
+        return json(res, 400, { error: 'loginId must be a non-empty string' })
+      }
+      json(res, 200, await oauth.poll(region, body.loginId))
     })
-    const disposeTransfer = ctx.webServer.register({
+    route({
       kind: 'exact',
       path: WORKBUDDY_TRANSFER_PATH,
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -2308,7 +2392,7 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
         // arbitrary file text: POST + loopback like every other mutation, so
         // another origin can neither pull credentials nor plant them.
         if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
+        if (!requireLoopback(req, res, deps)) return
         const region = requestRegion(req, res)
         if (region === undefined) return
         const action = transferActionOf(req.url ?? '/')
@@ -2339,7 +2423,10 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
             // let it reach a cache.
             return jsonPrivate(res, 200, answer)
           }
-          const body = await readJsonBody(req) as { text?: unknown, indexes?: unknown }
+          // THE FILE ROUTE GETS THE FILE CAP, not the probe's. `text` is the whole
+          // export file, and a single account from a sibling tool measured 108 KiB
+          // (issue #229) — past the probe's 64 KiB, so a valid import failed.
+          const body = await readJsonBody(req, TRANSFER_BODY_LIMIT) as { text?: unknown, indexes?: unknown }
           if (typeof body.text !== 'string' || body.text.trim() === '') {
             return json(res, 400, { error: 'text must be the transfer file\'s JSON content' })
           }
@@ -2354,6 +2441,12 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
           }
           return json(res, 200, await transfer.importAccounts(region, body.text, indexes))
         } catch (error: unknown) {
+          // TOO LARGE IS THE CLIENT'S ERROR, NOT OURS (issue #229): 413 is what the
+          // protocol says, and 500 sends the reader hunting for a server-side fault
+          // that does not exist. The message names the limit so the user can act.
+          if (error instanceof JsonBodyTooLargeError) {
+            return json(res, 413, { error: safeMessage(error) })
+          }
           json(res, 500, { error: safeMessage(error) })
         }
       },
@@ -2377,18 +2470,8 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
      * leave a ghost pill describing a turn that already ended. Answering an
      * empty document keeps "off" inside the same code path as "no turns".
      */
-    const disposeCliLive = ctx.webServer.register({
-      kind: 'exact',
-      path: WORKBUDDY_CLI_LIVE_PATH,
-      handler: (req: IncomingMessage, res: ServerResponse) => {
-        if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
-        if (!requireLoopback(req, res)) return
-        try {
-          json(res, 200, deps.cliLive?.() ?? { turns: [], serverTime: Date.now() })
-        } catch (error: unknown) {
-          json(res, 500, { error: safeMessage(error) })
-        }
-      },
+    raw({ path: WORKBUDDY_CLI_LIVE_PATH, method: 'GET' }, (_req, res) => {
+      json(res, 200, deps.cliLive?.() ?? { turns: [], serverTime: Date.now() })
     })
     /**
      * 设备头设置：档位切换 + 每账号的虚拟参数。
@@ -2397,13 +2480,13 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
      * 都是**即时生效**——这里没有草稿，因为齿轮改的是"这台机器对外声称自己是谁"，
      * 一个需要点保存才生效的设备身份，会让"我改完到底发出去的是什么"变成猜测。
      */
-    const disposeDeviceProfile = ctx.webServer.register({
+    route({
       kind: 'exact',
       path: WORKBUDDY_DEVICE_PROFILE_PATH,
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         // 闸门先于一切：包括"这条路由有没有接线"。503 会顺带告诉一个外部来源
         // "此路由存在但未接"——那不是它该知道的事；403 对任何来源都是同一句话。
-        if (!requireLoopback(req, res)) return
+        if (!requireLoopback(req, res, deps)) return
         const port = deps.deviceSettings
         if (port === undefined) {
           return json(res, 503, { reason: 'device-settings-unavailable', error: 'device settings unavailable' })
@@ -2500,12 +2583,12 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
      * 放在 POST 后面不是形式主义——它会进浏览器历史、会被 proxy 记日志、会被截图，
      * 而 `GET` 是三者里最容易被动触发的（预取、刷新、插件间的探测）。
      */
-    const disposeDeviceSdk = ctx.webServer.register({
+    route({
       kind: 'exact',
       path: WORKBUDDY_DEVICE_SDK_PATH,
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         // 同上：闸门先于"是否接线"，否则 503 会把这条路由的存在性告诉外部来源。
-        if (!requireLoopback(req, res)) return
+        if (!requireLoopback(req, res, deps)) return
         const port = deps.deviceSdk
         if (port === undefined) {
           return json(res, 503, { reason: 'device-sdk-unavailable', error: 'device sdk unavailable' })
@@ -2553,30 +2636,6 @@ export function registerWorkBuddyStatusRoute(ctx: Context, deps: WorkBuddyStatus
         json(res, 400, { error: "action must be 'refresh', 'reveal', 'enable' or 'disable'" })
       },
     })
-    return () => {
-      // EVERY route registered above must appear here. `benefit/claim` was
-      // missing from this list (issue #86), and the cost is not a stray handler:
-      // the host's WebServer throws on a second register of the same path, so
-      // the leak from mount N makes mount N+1 throw ON this path and abandon
-      // every route registered after it. That is why a hot reload left half the
-      // card's buttons answering `405` with an empty body — the host's own 405,
-      // meaning "no such route".
-      disposeBenefitClaim()
-      disposeRefresh()
-      disposeMediaModels()
-      disposeCheckin()
-      disposeAccounts()
-      disposeUsage()
-      disposeAccountCredits()
-      disposeProbe()
-      disposeTps()
-      disposePool()
-      disposeOAuth()
-      disposeTransfer()
-      disposeDiagWrite()
-      disposeCliLive()
-      disposeDeviceProfile()
-      disposeDeviceSdk()
-    }
+    return () => { for (const dispose of disposers) dispose() }
   }, 'dsh-connect-workbuddy: Web status route')
 }

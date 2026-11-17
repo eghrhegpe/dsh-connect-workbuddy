@@ -68,6 +68,8 @@ import {
   WORKBUDDY_PROVIDER_DISPLAY_NAMES,
   WORKBUDDY_PROVIDERS,
 } from './adapter.ts'
+import { resolveCnGateway } from './cn-gateway.ts'
+import type { CnGatewayRejection } from './cn-gateway.ts'
 import { createContextRescue } from './context-rescue.ts'
 import type { RescueAgents, RescueCompaction, RescueTokenMeter } from './context-rescue.ts'
 import {
@@ -79,6 +81,7 @@ import type { WorkBuddyAdapter, ForeignThinkingBlock } from './adapter.ts'
 import { createWorkBuddyShim } from './shim.ts'
 import { MEDIA_MODEL_TTL_MS, registerWorkBuddyImageTool, type ToolsServiceLike } from './image-tool.ts'
 import { registerWorkBuddyVideoTool } from './video-tool.ts'
+import { IMAGE_TAG_TEXT_TO_IMAGE } from './image-gen.ts'
 import type { WorkBuddyMediaModel } from './image-gen.ts'
 import {
   createCliBridgeRuntime,
@@ -88,6 +91,7 @@ import {
   type CliBridgeSettings,
 } from './cli-bridge/mount.ts'
 import type { DirectoryOf } from './cli-bridge/tool.ts'
+import { readProjectedState } from './cli-bridge/services.ts'
 import type {
   BridgeCommandsService,
   BridgeProjectionReader,
@@ -115,7 +119,7 @@ import {
   effectiveMembersOf,
   rankPool,
 } from './account-pool.ts'
-import { readPoolProbes, writePoolProbes } from './account-pool-store.ts'
+import { readPoolProbes, writePoolProbes, reconcilePoolCredits } from './account-pool-store.ts'
 import {
   autoCheckinRegions,
   emptyAutoCheckinState,
@@ -124,7 +128,8 @@ import {
   localDayKey,
   nextDelayMs,
   pendingTargets,
-  summarizeAutoCheckin,
+  checkinReadingFresh,
+  todaySummary,
   AUTO_CHECKIN_IDLE_MS,
 } from './auto-checkin.ts'
 import type { AutoCheckinState } from './auto-checkin.ts'
@@ -137,7 +142,8 @@ import type { WorkBuddyRegion } from './upstream.ts'
 import { attachBusyLevels } from './busy.ts'
 import type { WorkBuddyBusyLevel } from './busy.ts'
 import { registerWorkBuddyStatusRoute } from './web-status.ts'
-import { clearHostHeartbeat, writeHostHeartbeat } from './host-heartbeat.ts'
+import { assertTrustedAuthority } from './loopback.ts'
+import { clearHostHeartbeat, writeHostHeartbeat, type WorkBuddyHostHeartbeatOwner } from './host-heartbeat.ts'
 
 export {
   WORKBUDDY_GLOBAL_PROVIDER,
@@ -218,6 +224,8 @@ export {
   parseReasoning,
   parseUpstreamModel,
   prepareChatBody,
+  deriveStableConversationId,
+  conversationIdFromSessionId,
   modelIdOfBody,
   knownRegionOf,
   regionOf,
@@ -248,6 +256,7 @@ export {
   writeHostHeartbeat,
   workbuddyHostHeartbeatPath,
   type WorkBuddyHostHeartbeat,
+  type WorkBuddyHostHeartbeatOwner,
 } from './host-heartbeat.ts'
 export { WORKBUDDY_CONNECT_VERSION } from './version.ts'
 export {
@@ -281,6 +290,8 @@ import {
   WORKBUDDY_REGIONS,
   WORKBUDDY_SETTINGS_NS,
   WORKBUDDY_USAGE_PATH,
+  WORKBUDDY_POLL_INTERVALS_MS,
+  WORKBUDDY_DEFAULT_POLL_INTERVAL_MS,
   regionOfStatusUrl,
   toPersistedWorkBuddyModel,
   withWorkBuddyRegion,
@@ -293,8 +304,7 @@ import {
   // rule heals both halves (the "restart reset" report).
   regionsMapOf,
   regionsFieldIsCorrupt,
-  // Imported for this module's own use AND re-exported below, so moving the
-  // implementation to the shared bridge did not change the public API.
+  // 从 shared bridge 转出给消费者（`WorkBuddy.unwrapVolatileDeep`），本文件不直接用。
   unwrapVolatileDeep,
   type WorkBuddyWebAccount,
   type WorkBuddyWebCheckin,
@@ -389,6 +399,13 @@ export interface WorkBuddyRegionState {
    */
   showCreditsInMainUi?: boolean
   /**
+   * Whether the composer pill shows its "· N 新模型" segment (opt-IN).
+   *
+   * Absent means OFF: "new" means first seen by this machine, so on a fresh
+   * install the whole roster qualifies and the number means nothing.
+   */
+  showNewModelsInMainUi?: boolean
+  /**
    * Whether the model may call the image-generation tool here (opt-IN).
    *
    * The only switch in this interface where an ABSENT value means OFF. Every
@@ -403,6 +420,20 @@ export interface WorkBuddyRegionState {
    * decides to spend, so an upgrade must never hand out a spending capability.
    */
   videoToolEnabled?: boolean
+  /**
+   * Which text-to-image model this region generates with (issue #241).
+   *
+   * Absent or `''` means "no choice" — the tool takes the catalog's first model
+   * for that tag, so a config predating this field keeps its exact behaviour.
+   * Set to `hunyuan-image-v3.0` to get output WITHOUT the "AI生成 WORKBUDD>"
+   * watermark, at ~11.1 credits/image instead of ~6 and with a smaller maximum
+   * size (2048 px edge, 1,048,576 px total).
+   *
+   * A free id rather than an enum, deliberately: the watermark-free model is not
+   * in the upstream catalog (it is the official CLI's hard-coded fallback), and
+   * a stale pick must degrade to "no choice" rather than fail a generation.
+   */
+  preferredImageModel?: string
   /**
    * The video model the user pinned in the card, keyed by video tag
    * (`text-to-video` / `image-to-video`), value is a model id from this
@@ -486,6 +517,28 @@ export interface WorkBuddyRegionState {
    * decides, and which refuses to name a tier the model does not declare.
    */
   defaultThinkingEfforts?: Record<string, string>
+  /**
+   * An alternative CN gateway host (issue #220).
+   *
+   * Only the CN region reads it; the international gateways follow the
+   * credential's own brand domain and have no equivalent setting.
+   *
+   * EXISTS FOR ONE CASE: a corporate network that filters on the TLS
+   * ClientHello's SNI. `copilot.tencent.com` is then reset before any HTTP is
+   * sent (`ECONNRESET`, <100ms) while the WorkBuddy desktop app keeps working,
+   * because the app reads a failover list from its own config and also uses
+   * `wb.tencentbuddy.com`. Without this field the plugin is simply unusable on
+   * such a network, and looks broken rather than filtered.
+   *
+   * The value is a HOST, validated against a closed allowlist by
+   * `resolveCnGateway` (`src/cn-gateway.ts`) — never a free-form URL. That
+   * allowlist is the security boundary, not a convenience: this base carries
+   * `Authorization: Bearer <token>` on every CN request, so accepting an
+   * arbitrary host would turn a settings file into a token-exfiltration
+   * primitive. Empty/absent means the built-in gateway, i.e. the behaviour
+   * before #220.
+   */
+  cnBase?: string
   /** This region's account-pool preferences (opt-in; see {@link WorkBuddyPoolPreferences}). */
   pool?: WorkBuddyPoolPreferences
 }
@@ -671,6 +724,15 @@ export interface Config {
    */
   wireProfile?: 'conservative' | 'balanced'
   /**
+   * How often the card refreshes its account table, in milliseconds.
+   *
+   * One of 60000 / 300000 / 600000 / 1800000 / 3600000; absent reads as 5
+   * minutes. This is the setting that decides the plugin's upstream request
+   * volume (one credits read plus one check-in read per pooled account, per
+   * refresh), and the composer account panel follows it.
+   */
+  pollIntervalMs?: number
+  /**
    * SDK 功能的**总开关**（默认开）。
    *
    * 关掉之后：不发现 SDK 目录、不起取 token 的子进程、不后台预热——真实值档因此
@@ -719,6 +781,20 @@ export interface Config {
    */
   usageIdentity?: boolean
   /**
+   * 会话 id 稳定化 A/B 开关，默认关；详见配置项 description 与 upstream.ts。
+   * 开启后只固定 X-Conversation-ID，其余三件套仍每请求现生成。
+   */
+  stableConversationId?: boolean
+  /**
+   * Route B (opt-in): derive the upstream `X-Conversation-ID` from the HOST
+   * session id instead of the request prefix. The session id travels from the
+   * host through pi-ai to the loopback shim as session-affinity HEADERS, and the
+   * shim/upstream turn it into a domain-separated digest — the real session id
+   * never leaves the process. OFF by default; independent of route A. See
+   * `docs/ROUTE-B-SESSION-ID.md`. No upstream mechanism is asserted.
+   */
+  sessionConversationId?: boolean
+  /**
    * Move the harness's injected context above the real prompt (issue #132).
    *
    * The WorkBuddy usage page records the last `user` message as the request
@@ -742,10 +818,13 @@ export interface Config {
    *
    * When a session moves between providers, `dsh-llm-pi-ai` rebuilds the other
    * provider's assistant turns with `api: 'dsh-foreign'`, and pi-ai's
-   * `isSameModel` then fails — so it does not DROP their `thinking` blocks, it
-   * rewrites each one to plain `text` (`transform-messages.js:87–90`). The
-   * other model's working notes therefore arrive as this turn's answer, and the
-   * model copies that shape on every later turn.
+   * `isSameModel` then fails — so up to pi-ai 1.2 it did not DROP their
+   * `thinking` blocks, it rewrote each one to plain `text`. The other model's
+   * working notes therefore arrived as this turn's answer, and the model copied
+   * that shape on every later turn. (pi-ai 1.3 discards such a block instead,
+   * which is the same outcome this switch produces — see the note on
+   * `dropForeignThinking` in `adapter.ts` for why the repair still runs
+   * unconditionally.)
    *
    * On, those blocks are removed from the request instead: they carry no
    * `thinkingSignature` (the host builds them without one), so they could never
@@ -757,6 +836,15 @@ export interface Config {
    * opt-in on the same rule as {@link Config.usageIdentity}.
    */
   dropForeignThinking?: boolean
+  /**
+   * Strip every historical thinking block from the request (issue #213).
+   *
+   * A reasoning REDACTION rather than a repair: the channel gate scans the text
+   * we send, and past reasoning rides along as `reasoning_content` whenever a
+   * block carries a signature. Costs the model its own earlier reasoning, so it
+   * is off unless the user says otherwise.
+   */
+  dropAllThinking?: boolean
   /**
    * Move the host's session-title request onto the hidden lightweight model
    * (issues #132/#133). Off by default: it is a real upstream request either
@@ -809,6 +897,13 @@ export interface Config {
      */
     text?: string
   }
+  /**
+   * 部署方为插件自身路由声明的可信 authority（issue #261）。默认空，见下方
+   * schema 的说明：反代后面 DSH 绑回环、Host 是公网地址，插件的 Host/Origin
+   * 闸门会全部 403；加一条白名单让宿主与插件对同一个 Host 的判定一致。
+   * 元素是裸 `host[:port]`，在挂载时逐条校验；请求时读取，改动无需重载。
+   */
+  trustedHosts?: string[]
 }
 
 const modelConfig = z.object({
@@ -874,17 +969,79 @@ const regionStateConfig = z.object({
    * single shared switch would force them to either show a permanently empty
    * row or lose the one that works.
    *
-   * ON by default (opt-out). The plugin card is not reachable in every host —
-   * a market plugin can own the Plugins tab and never render
-   * `plugins.bundle.config` — so a feature that is off until discovered would be
-   * off forever for those users. The line carries its own `×` in the sidebar,
-   * which is reachable exactly where the feature renders.
+   * ON by default (opt-out). The configuration page is not reachable in every
+   * host — a composition can omit the Settings shell, and even where it exists
+   * the user has to know the page is there — so a feature that is off until
+   * discovered would be off forever for those users. The line carries its own
+   * `×` in the sidebar, which is reachable exactly where the feature renders.
    */
   showCreditsInMainUi: z.boolean().default(true).description('Show this region\'s remaining credits at the DSH sidebar foot (opt-out; the line carries its own hide button)'),
+  /**
+   * Whether the composer pill carries its "· N 新模型" segment (opt-IN, default
+   * off).
+   *
+   * WHY OFF BY DEFAULT. "New" here means *first seen by this machine*, not *new
+   * upstream* — the plugin cannot observe when the upstream listed a model, only
+   * when its own roster history first recorded the id. On a fresh install every
+   * id is first-seen, so the very first refresh announces the entire roster as
+   * new: a number that is true by construction, says nothing about the upstream,
+   * and reads as a defect.
+   *
+   * It is a genuinely useful signal ONCE history exists, and it WAS already on,
+   * so the people who want it would lose it to a silent change. Hence opt-in
+   * rather than removal: the segment is worth having, it is just not worth
+   * showing to someone who never asked for it. The same switch governs the "新"
+   * mark on individual picker rows — both read one snapshot (see
+   * `WorkBuddyModelLabel`), so the two surfaces cannot disagree.
+   */
+  showNewModelsInMainUi: z.boolean().default(false).description(
+    'Show the "· N 新模型" segment (and the per-row "新" mark) in the composer. '
+    + '"New" means first seen BY THIS MACHINE, not newly listed upstream — on a fresh '
+    + 'install that is the whole roster. Off by default.',
+  ),
   creditPosition: z.union([z.const('composer'), z.const('stats')]).default('composer').description('Where the credit readout sits: "composer" = the composer tool row (default), "stats" = the ambient row below the composer card, next to the shell\'s own token pills. Choose "stats" if another plugin occupies the composer row.'),
   lastCatalog: z.array(modelConfig).default([]),
   enabledModelIds: z.array(z.string()).default([]),
   imageModelIds: z.array(z.string()).default([]),
+  /**
+   * Which text-to-image model this region uses, as picked in the card (issue #241).
+   *
+   * An EMPTY string means "no choice": the tool takes the group's first model,
+   * which is whatever the upstream catalog lists first (`hunyuan-image-alpha` in
+   * the CN region as of 2026-11-12). Set it to `hunyuan-image-v3.0` for output
+   * with no watermark.
+   *
+   * Why a free string and not an enum: the watermark-free model is NOT in the
+   * `/v3/config` catalog — it is the official CLI's own hard-coded fallback — so
+   * an enum would have to hard-code a vendor id list that can change without
+   * this plugin being released. The tool validates it against the choices it can
+   * actually offer (`imageModelChoices`) and falls back silently when the id is
+   * stale, exactly like `preferredVideoModels`.
+   */
+  preferredImageModel: z.string().default('').description(
+    'Text-to-image model for this region, picked in the card. Empty = the catalog\'s first model. '
+    + 'Set "hunyuan-image-v3.0" for watermark-free output (CN region only; ~11.1 credits/image '
+    + 'instead of ~6, and a smaller size limit).',
+  ),
+  /**
+   * Alternative CN gateway host (issue #220); see the interface field of the
+   * same name. Empty = the built-in gateway.
+   *
+   * A plain string rather than a `union` of the allowed hosts on purpose: the
+   * allowlist lives in `src/cn-gateway.ts` and is enforced there with an
+   * explicit reason the card can word ("not a known CN host" vs "not https").
+   * Encoding it in the schema too would produce a validation error the settings
+   * layer reports as a generic schema failure, and the user would be told their
+   * value is invalid without being told which rule it broke.
+   */
+  cnBase: z.string().default('').description(
+    'Alternative CN gateway host for networks that filter copilot.tencent.com by TLS SNI (issue #220). '
+    + 'Must be an https URL on one of the CN brands: copilot.tencent.com, wb.tencentbuddy.com, '
+    + 'www.workbuddy.cn, www.codebuddy.cn (any subdomain of those registrable domains). '
+    + 'Empty keeps the built-in gateway. Chat, billing, catalog and check-in all follow it; '
+    + 'Origin/Referer keep naming the CN web app. CONNECTION-LAYER failures only — set it after '
+    + 'a filter, not to change your account or region.',
+  ),
   /**
    * Whether the model may call the image-generation tool (opt-IN, default off).
    *
@@ -1133,11 +1290,53 @@ export const Config: z<Config> = z.object({
       .default(false)
       .description("Send the chat conversation ids in the official client's 32-hex UUIDv7 shape and add a mirroring X-Request-ID. Off by default — it is a display alignment measured by a reporter, not by this plugin, and the chat channel identity (User-Agent) and request body never change."),
   ) as unknown as z<boolean>,
+  stableConversationId: asVolatile(
+    z.boolean()
+      .default(false)
+      .description("A/B 开关（路线 A，默认关）：开启时把 X-Conversation-ID 固定为从请求体不变前缀派生的亲和键（其余三件套仍每请求现生成）。该值不是宿主会话标识，不宣称会话隔离，也不证明上游按会话分区；相同前缀的独立会话会共享键。关闭时不进入派生分支。用于离线单变量命中率对照，详见 docs/STABLE-KEY-SEMANTICS.md。改动后需重载插件（配置在挂载时采样一次）。"),
+  ) as unknown as z<boolean>,
+  sessionConversationId: asVolatile(
+    z.boolean()
+      .default(false)
+      .description("Route B (默认关): derive the upstream X-Conversation-ID from the HOST session id instead of the request prefix. The session id reaches the loopback shim as pi-ai session-affinity headers and is replaced by a domain-separated digest before anything is sent upstream — the real session id never leaves the process. Independent of route A; takes effect on the next request without a reload. See docs/ROUTE-B-SESSION-ID.md. No upstream cache-key or routing mechanism is asserted."),
+  ) as unknown as z<boolean>,
   wireProfile: asVolatile(
     z.union([z.const('conservative'), z.const('balanced')])
       .default('balanced')
       .description('Outbound identity profile. "balanced" (default) makes every request claim the same client (WorkBuddy product/IDE/agent headers, X-CodeBuddy-Request, Accept-Language, X-Root-Request-ID, and a per-account X-Machine-ID/X-Session-ID pair) and gives the billing routes a User-Agent plus Origin/Referer. "conservative" restores the 5.16.0 bytes exactly, including X-Product: SaaS.'),
   ) as unknown as z<'conservative' | 'balanced'>,
+  /**
+   * How often the card re-reads the usage document.
+   *
+   * GLOBAL, not per-region: the card polls ONE region at a time (whichever tab
+   * is open), so a per-region value would be a setting the user edits per tab
+   * while only one of them is ever in effect. The composer account panel reads
+   * the same number, which is what keeps the two surfaces from disagreeing
+   * about one account — the complaint that fixed the panel at 60s in the first
+   * place.
+   *
+   * A CLOSED SET of five values rather than a free number: this interval decides
+   * the plugin's upstream request volume, and a typo'd `0` or a hand-written
+   * `1000` would turn a display refresh into a poll the upstream could rate
+   * limit. The same five are what the dropdown offers, so the control and its
+   * validation cannot drift apart.
+   *
+   * WHY THE DEFAULT MOVED OFF 60s: one refresh reads a credits document AND a
+   * check-in status per pooled account, so a 4-account pool at 60s is ~11,520
+   * requests a day for figures that move slowly. 5 minutes is a fifth of that
+   * and still far finer than the 30-minute auto check-in heartbeat.
+   */
+  pollIntervalMs: asVolatile(
+    z.union([
+      z.const(60_000),
+      z.const(5 * 60_000),
+      z.const(10 * 60_000),
+      z.const(30 * 60_000),
+      z.const(60 * 60_000),
+    ])
+      .default(5 * 60_000)
+      .description('How often the card refreshes its account table: 60000 (1 min), 300000 (5 min, default), 600000 (10 min), 1800000 (30 min) or 3600000 (60 min), in milliseconds. One refresh costs a credits read plus a check-in read per pooled account, so this is the setting that decides the plugin\'s upstream request volume. The composer account panel follows this value so the two surfaces cannot disagree about one account.'),
+  ) as unknown as z<number>,
   deviceSdkEnabled: asVolatile(
     z.boolean()
       .default(false)
@@ -1174,6 +1373,46 @@ export const Config: z<Config> = z.object({
         'from the request; text and tool calls are untouched. Off by default for the same-route leg ' +
         'because it changes bytes the upstream counts.'),
   ) as unknown as z<boolean>,
+  dropAllThinking: asVolatile(
+    z.boolean()
+      .default(false)
+      .description('Strip EVERY historical thinking block before the request goes out (issue #213). ' +
+        'The channel gate scans the request text, and a 11128 report matched every banned opening against ' +
+        'this session\'s own reasoning blocks: WorkBuddy answers reasoning in `reasoning_content`, pi-ai ' +
+        'records that field name as the block signature and replays it under the same name, so past ' +
+        'reasoning rides along in the request and is one of the things carrying the text the gate refuses. ' +
+        'On, all thinking blocks are removed from the request; your messages, tool calls and ' +
+        'the model\'s answers are untouched, but the model no longer sees its own earlier reasoning. ' +
+        'OFF by default: that loss is real, so it is a deliberate answer to a 11128 you can match to ' +
+        'reasoning text, not a default. Takes effect on the next turn, no reload.'),
+  ) as unknown as z<boolean>,
+  /**
+   * Authorities the deployer declared trusted for the plugin's own routes
+   * (issue #261). OFF (empty) by default, so nothing changes for a loopback or
+   * LAN-bound deployment. Add the public authority when DSH sits behind a
+   * reverse proxy that forwards Host unchanged: the harness binds a loopback
+   * address, so `req.socket.localAddress` is always 127.0.0.1 and the card's
+   * Host/Origin gate can never match `Host: <public authority>` — every route
+   * would answer 403 `host-not-trusted` even though the harness's own `/api`
+   * accepts that same Host via `--trusted-host`.
+   *
+   * Each entry is a bare `host[:port]` authority; a port-less entry matches the
+   * hostname on any port, an explicit-port entry matches exactly that
+   * authority. Values are validated by `assertTrustedAuthority` at mount so a
+   * typo fails loudly instead of silently granting a hostname prefix. This is
+   * NOT authentication (Host/Origin are forgeable) and does not weaken DNS
+   * rebinding defense: an attacker's domain is not on the list, loopback and
+   * the listener's own address are still accepted first, and `0.0.0.0`/`[::]`
+   * are still refused.
+   *
+   * Volatile and read at REQUEST time: adding an authority must not require a
+   * full plugin reload (which would drop in-flight requests) to take effect.
+   */
+  trustedHosts: asVolatile(
+    z.array(z.string()).default([]).description(
+      'Extra Host authorities the plugin\'s settings-card routes accept when DSH sits behind a reverse proxy (e.g. ["192.168.1.250:8443"] or ["dsh.example.com"]). Each entry is a bare host[:port]; a port-less entry matches that host on any port. Loopback, the listener\'s own address and the 0.0.0.0/[::] refusal are unchanged. Off by default. Takes effect without a reload.',
+    ),
+  ) as unknown as z<string[]>,
   sessionTitle: asVolatile(
     z.object({
       enabled: z.boolean().default(false),
@@ -1415,6 +1654,19 @@ export async function legacyAttributionRegion(
  * upstream never leaves a provider empty.
  */
 export function apply(ctx: Context, config: Config): void {
+  /**
+   * 反代部署下插件自己路由的可信 Host（issue #261）。
+   *
+   * 在挂载期逐条校验「裸 authority」，拼错的值宁可让插件加载失败，也不要等请求
+   * 时才 403、或悄悄授权一个 hostname 前缀（宿主自己的 `assertTrustedAuthority`
+   * 是同一条边界）。但**读取**放在下面的 `trustedHosts()` 里、每次请求现读：
+   * 这是个 volatile 字段，用户加一条白名单不该触发整插件重载（会丢在途请求）。
+   */
+  const trustedHosts = (): readonly string[] => {
+    const value = unwrapVolatile(config.trustedHosts) ?? []
+    return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
+  }
+  for (const entry of trustedHosts()) assertTrustedAuthority(entry)
   // The CN catalog prefers `/v3/config` and falls back to the legacy document.
   // A fallback is worth a line in the log: it means the card's roster may no
   // longer match the app's prices, which is a user-visible difference rather
@@ -1441,37 +1693,66 @@ export function apply(ctx: Context, config: Config): void {
    * 卸载，而设置随时会变，所以目录每次 `probe` 现问一次。`deviceProfiles` 读盘有
    * 5 秒缓存，保存会立即失效它。
    *
-   * ⚠️ **总开关优先于预热**（`deviceSdkEnabled`）：关掉就不建定时器、不预取。
-   * 留着 `createTuringSdk()` 本身是因为端口（`createDeviceSdkPort`）仍要能回答
-   * "这个功能被关掉了"——它读到的是 `disabled` 状态，而不是一块空白面板。
-   */
-  /**
-   * 总开关：**默认关**（`default(false)`）。
+   * 总开关只留**一份活真值**。曾经这里写 `const flag = unwrapVolatile(...) === true`
+   * 把布尔在 apply 期求值一次传给句柄，而 `readEnabled()` 却每次现读活引用——
+   * volatile 字段就地修改、插件不重挂，于是「勾选框是开的、probe 永远答 disabled」。
+   * 现在两处共用 `deviceSdkEnabled()`。句柄即使关掉也保留，因为端口仍要能回答
+   * "这个功能被关掉了"（`disabled`），而不是给一块空白面板。
    *
-   * 与档位默认值一致：档位默认「虚拟值」本来就不发这个 token，那么默认去发现
-   * SDK、起子进程、每 10 分钟取一次，取到的东西一次也用不上。更一般地说，一个
-   * 会碰用户机器上第三方原生模块的能力，默认该由用户主动打开。
-   *
-   * `=== true` 而不是 `!== false`：`undefined`（老配置文件里没有这个字段）必须
-   * 落到"关"，与 `default(false)` 同一个答案。写成 `!== false` 会让"未设置"和
-   * "显式开启"分叉，升级后老用户静默拿到与 schema 默认相反的行为。
+   * `=== true`：`undefined`（老配置没有这一项）落到"关"，与 `default(false)` 一致。
    */
-  const deviceSdkEnabled = unwrapVolatile(config.deviceSdkEnabled) === true
+  const deviceSdkEnabled = (): boolean => unwrapVolatile(config.deviceSdkEnabled) === true
   const turing = createTuringSdk({
     productVersion: APP_VERSION,
     dirSource: () => deviceProfiles.sdkDir(),
-    // 关掉之后连发现链都不该跑：目录仍然解析得出来，但 probe 直接答 disabled，
-    // 因此不会有任何一次子进程被创建。
-    enabled: deviceSdkEnabled,
+    // getter 而非求值后的布尔：句柄活到卸载，设置随时会变。
+    get enabled() { return deviceSdkEnabled() },
   })
-  if (deviceSdkEnabled) turing.startAutoRefresh()
+  /** 让预热链跟随开关：开则补建（内部幂等），关则立即拆除。 */
+  const syncDeviceSdk = (): void => {
+    if (deviceSdkEnabled()) turing.startAutoRefresh()
+    else turing.stopAutoRefresh()
+  }
+  syncDeviceSdk()
   ctx.effect(() => () => { turing.stopAutoRefresh() })
+
+  /**
+   * Announce a CN gateway override, ONCE per distinct value / failure.
+   *
+   * The reader runs on every CN request, so logging unconditionally would turn
+   * one misconfiguration into a warn per request. Keyed on the VALUE rather than
+   * a plain boolean, so fixing the setting and breaking it again both get said —
+   * a user who is iterating on hosts needs to see each attempt acknowledged.
+   */
+  let announcedCnBase: string | undefined
+  let announcedCnBaseFailure: string | undefined
+  const warnCnBaseOnce = (base: string): void => {
+    if (announcedCnBase === base) return
+    announcedCnBase = base
+    // Per-request failure text is deliberately part of it: an ECONNRESET here is
+    // the whole point of the setting, and naming the host is what tells the user
+    // which of their attempts is in force.
+    ctx.logger.warn(`dsh-connect-workbuddy: CN gateway overridden to ${base} (issue #220). Chat, billing, catalog and check-in follow it; Origin/Referer still name the CN web app.`)
+  }
+  const warnCnBaseInvalidOnce = (reason: CnGatewayRejection, value: string): void => {
+    const key = `${reason}:${value}`
+    if (announcedCnBaseFailure === key) return
+    announcedCnBaseFailure = key
+    const why = reason === 'malformed'
+      ? 'it is not an absolute URL'
+      : reason === 'insecure'
+        ? 'only https is accepted (a plaintext base would put the bearer token on the wire in clear)'
+        : 'its host is not one of the CN brands (copilot.tencent.com, wb.tencentbuddy.com, workbuddy.cn, codebuddy.cn)'
+    ctx.logger.warn(`dsh-connect-workbuddy: ignoring regions.cn.cnBase "${value}" — ${why}. Using the built-in CN gateway.`)
+  }
+
   const client = new WorkBuddyUpstreamClient(
     message => {
       ctx.logger.warn(`dsh-connect-workbuddy: ${message}`)
     },
     {
       usageIdentity: unwrapVolatile(config.usageIdentity) === true,
+      stableConversationId: unwrapVolatile(config.stableConversationId) === true,
       // 未配置时由 upstream 的 DEFAULT_WIRE_PROFILE 决定（`balanced`），这里
       // 不重复写一份默认值——两处默认值是它们开始分叉的方式。
       ...unwrapVolatile(config.wireProfile) === undefined
@@ -1496,6 +1777,28 @@ export function apply(ctx: Context, config: Config): void {
         // 真实值档的 token 源。档位由 `deviceProfiles.mode()` 决定：真实值档只
         // 认这一个源，虚拟值档完全不碰它（见 `wireIdentity`）。
         realDevice: turing.tokens,
+        /**
+         * CN 网关覆盖（issue #220）：**每次请求现读**，不是一个采样值。
+         *
+         * `regions` 是 volatile 字段，用户保存后不重启插件；这里若在构造期采样
+         * 一次，改设置就只有重启才生效，而「填了没反应」正是本设置唯一的用途。
+         *
+         * 只对 CN 生效，且只有 `resolveCnGateway` 通过时才返回覆盖值：
+         * 校验失败一律退回内置网关并记一条 warn。**退回而不是抛**，因为这条
+         * 路径在每一请求上；但绝不静默——用户填了个不被接受的 host 却一直用着
+         * 默认网关，会让他继续怀疑是网络，而不是自己填错。
+         */
+        cnBase: () => {
+          const live = current()
+          const raw = regionStateOf(live, 'cn').cnBase
+          const resolved = resolveCnGateway(raw)
+          if (resolved.ok) {
+            if (resolved.overridden) warnCnBaseOnce(resolved.base)
+            return resolved.overridden ? resolved.base : ''
+          }
+          warnCnBaseInvalidOnce(resolved.reason, resolved.value)
+          return ''
+        },
       }
     })(),
   )
@@ -1516,6 +1819,11 @@ export function apply(ctx: Context, config: Config): void {
    * Invalidated by this plugin's own check-in batch (the only writer that can
    * change the answer during a session), so the user sees their result
    * immediately instead of waiting out the TTL.
+   *
+   * A reading is ALSO bounded by the local day, not just by the TTL — see
+   * `checkinReadingFresh`. Both readers go through it, because an entry is an
+   * answer to "has this account checked in TODAY" and a `true` read at 23:58
+   * must not be served at 00:08.
    */
   const checkinStateCache: Partial<
     Record<WorkBuddyRegion, Record<string, { checkedIn: boolean, atMs: number }>>
@@ -1578,6 +1886,9 @@ export function apply(ctx: Context, config: Config): void {
       logger: ctx.logger,
       channelPerturbation: unwrapVolatile(config.channelPerturbation) ?? 'failure',
       keepPromptLast: unwrapVolatile(config.keepPromptLast) === true,
+      // Route B: a LIVE getter — the card can be toggled mid-session and the
+      // next request picks it up, unlike route A's mount-time sample.
+      sessionConversationId: () => unwrapVolatile(current().sessionConversationId) === true,
       extraInjectedPrefixes: unwrapVolatile(config.extraInjectedPrefixes) ?? [],
       sessionTitle: unwrapVolatile(config.sessionTitle) ?? {},
       /**
@@ -1616,7 +1927,10 @@ export function apply(ctx: Context, config: Config): void {
       // renders "could not produce a useful summary", so this is the only route
       // the observation takes to a surface the user can see.
       reportRefusal: report => { recordRefusal(report) },
-      prepareAccount: () => applyPoolSelection(region),
+      prepareAccount: async signal => {
+        await refreshDepletedPoolCredits(region, signal)
+        if (!signal?.aborted) await applyPoolSelection(region)
+      },
       failoverAccount: triedAccountIds => failoverAccountFor(region, triedAccountIds),
       // Asked only after a request has ALREADY failed and the pool found nowhere
       // to go, so the reply can say why instead of only that it tried. It runs at
@@ -2344,130 +2658,94 @@ export function apply(ctx: Context, config: Config): void {
       })))
   }
 
-  // 生图工具：跟随**两个区**的开关，而不是在 apply 期判一次。
-  //
-  // 挂不挂由 `imageToolRegionOf` 决定：任一区「开着 + 用户显式打开了自主生图」
-  // 就注册。以前只挂国内区，因为 `text-to-image` 模型只出现在国内区的产品配置里
-  // （`hunyuan-image-alpha`）；2026-10-25 实测国际区也有一条
-  // （`hy-image-3.5`，同时带 `text-to-image` 与 `image-to-image`），国际区账号
-  // 因此能真画图，而不是一个每次调用都报「没有生图模型」的按钮。两区单价不同
-  // （国内区 5.71、国际区 0.03 积分/张），所以工具文案不再写死一张的价钱，
-  // 改为回报上游结算里真实的 `data.usage.credit`。
-  //
-  // `tools` 是宿主自己的服务（`class Tools extends Service`，服务名 `tools`），
-  // 用 `ctx.inject` 等它出现再注册，而不是 apply 期间 `ctx.get()` 采样一次：
-  // 采样会静默丢掉工具（同 webServer 的注释）。
-  //
-  // 开关是**注册与否**的门，必须读活值：`regions` 是 volatile 字段，用户拨动
-  // 国内区开关走的是 volatile-only 更新（loader 只发 `loader/volatile-update`，
-  // 不重新 apply），所以 `if (regionEnabled(...))` 只在 apply 期求值一次的话，
-  // 启动时关着的用户之后打开永远看不到这个工具，而启动时开着的用户关掉之后
-  // 工具还挂着、只在调用时报「未登录」——把「区域已关闭」说成「没登录」。
-  let imageTools: ToolsServiceLike | undefined
-  let disposeImageTool: (() => void) | undefined
-  const syncImageTool = (value: Config): void => {
-    // TWO gates, both required: SOME enabled region must have an image model
-    // (both do since 2026-10-25 — CN `hunyuan-image-alpha`, global
-    // `hy-image-3.5`), and the user must have opted in for THAT region to let
-    // the model spend credits on its own. `imageToolEnabled` is opt-IN, so an
-    // upgrade never hands anyone a spending capability they did not ask for.
-    const wanted = imageToolRegionOf(value) !== undefined
-    if (wanted && disposeImageTool === undefined && imageTools !== undefined) {
-      disposeImageTool = registerWorkBuddyImageTool(imageTools, {
-        // 每次调用都重新挑区、重新解析凭据：用户可能在两次调用之间换账号、
-        // 关掉某个区，或把「自主生图」从国内区挪到国际区。
-        //
-        // 只挑**开着且显式打开**的区。给一个没被授权的区画图，等于绕过用户
-        // 按区做出的选择（开关是逐区的，见 `imageToolRegionOf`）。`resolve()`
-        // 在未登录时会抛，这里折成「试下一个被授权的区」，最后落成 undefined，
-        // 让工具给出「没有可用账号」而不是一个原始异常。
-        resolveCredential: async () => {
-          const live = current()
-          for (const region of REGION_KEYS) {
-            if (!regionEnabled(live, region)) continue
-            if (regionStateOf(live, region).imageToolEnabled !== true) continue
-            try {
-              return await stacks[region].store.resolve()
-            } catch {
-              continue
-            }
-          }
-          return undefined
-        },
-        listMediaModels: (credential, signal) => client.fetchMediaModels(credential, signal),
-        generateImage: (credential, request, signal) => client.generateImage(credential, request, signal),
-        editImage: (credential, request, signal) => client.editImage(credential, request, signal),
-        logger: ctx.logger,
+  /**
+   * 可选工具（生图 / 视频）的注册机。两者曾是两份 85% 相同的状态机：同一套
+   * `wanted && dispose === undefined && tools !== undefined` 闩锁、同一套逐区凭据
+   * 解析、同一套 `ctx.inject(['tools'])` 挂载与卸载。现在只保留差异 —— 门判据、
+   * 执行层工厂 —— 其余一份。
+   *
+   * `tools` 服务可能晚于 apply 出现，所以用 inject 等它；`wanted` 每次读活配置：
+   * 开关是 volatile 字段，loader 只广播、不重挂 apply。
+   */
+  type ToolOptIn = 'imageToolEnabled' | 'videoToolEnabled'
+  function mountOptionalTool(options: {
+    wanted: (value: Config) => boolean
+    register: (tools: ToolsServiceLike) => (() => void) | undefined
+  }): (value: Config) => void {
+    let tools: ToolsServiceLike | undefined
+    let dispose: (() => void) | undefined
+    const sync = (value: Config): void => {
+      const wanted = options.wanted(value)
+      if (wanted && dispose === undefined && tools !== undefined) {
+        dispose = options.register(tools)
+        return
+      }
+      if (!wanted && dispose !== undefined) {
+        dispose()
+        dispose = undefined
+      }
+    }
+    ctx.inject(['tools'], (toolsCtx) => {
+      tools = (toolsCtx as unknown as { tools?: ToolsServiceLike }).tools
+      if (tools === undefined) return
+      sync(current())
+      toolsCtx.effect(() => () => {
+        dispose?.()
+        dispose = undefined
+        tools = undefined
       })
-      return
-    }
-    if (!wanted && disposeImageTool !== undefined) {
-      disposeImageTool()
-      disposeImageTool = undefined
-    }
-  }
-  ctx.inject(['tools'], (toolsCtx) => {
-    imageTools = (toolsCtx as unknown as { tools?: ToolsServiceLike }).tools
-    if (imageTools === undefined) return
-    syncImageTool(current())
-    toolsCtx.effect(() => () => {
-      disposeImageTool?.()
-      disposeImageTool = undefined
-      imageTools = undefined
     })
+    return sync
+  }
+
+  /**
+   * 每次调用现挑区、现解析凭据：用户在两次调用之间换账号或关掉某区都要生效。
+   * `optIn` 必须是该工具自己的逐区开关 —— 生图不能借用视频已授权的区，否则绕过
+   * 用户按区做出的授权。
+   */
+  const toolCredential = (optIn: ToolOptIn) => async (): Promise<WorkBuddyCredential | undefined> => {
+    const live = current()
+    for (const region of REGION_KEYS) {
+      if (!regionEnabled(live, region)) continue
+      if (regionStateOf(live, region)[optIn] !== true) continue
+      try { return await stacks[region].store.resolve() } catch { continue }
+    }
+    return undefined
+  }
+
+  // 生图工具：任一「开着 + 显式授权」的区有生图模型就注册。两区单价不同，工具
+  // 文案不写死价钱，回报上游结算里真实的 `data.usage.credit`。
+  const syncImageTool = mountOptionalTool({
+    wanted: value => imageToolRegionOf(value) !== undefined,
+    register: tools => registerWorkBuddyImageTool(tools, {
+      resolveCredential: toolCredential('imageToolEnabled'),
+      listMediaModels: (credential, signal) => client.fetchMediaModels(credential, signal),
+      generateImage: (credential, request, signal) => client.generateImage(credential, request, signal),
+      editImage: (credential, request, signal) => client.editImage(credential, request, signal),
+      // 卡片上选的文生图模型（issue #241）。空串就是「没选」，工具按组内第一个走——
+      // 与视频的钉住同一个读法，只是生图只有一个 tag 组，不必按 tag 存一张表。
+      preferredImageModel: (credential, tag) => {
+        if (tag !== IMAGE_TAG_TEXT_TO_IMAGE) return undefined
+        const picked = regionStateOf(current(), regionOf(credential.domain)).preferredImageModel
+        return picked === undefined || picked === '' ? undefined : picked
+      },
+      logger: ctx.logger,
+    }),
   })
 
-  // 视频生成工具：架构同生图工具（跟随两个区开关、ctx.inject 等 tools 服务出现、
-  // 注册/卸载读活值），只是执行层是 submitVideo→pollVideoTask→downloadVideo 的
-  // 异步流程（见 video-tool.ts / docs/VIDEO_GEN.md）。选模型复用同一个媒体目录缓存
-  // 与 video 标签（text-to-video / image-to-video）。
-  let videoTools: ToolsServiceLike | undefined
-  let disposeVideoTool: (() => void) | undefined
-  const syncVideoTool = (value: Config): void => {
-    const wanted = videoToolRegionOf(value) !== undefined
-    if (wanted && disposeVideoTool === undefined && videoTools !== undefined) {
-      disposeVideoTool = registerWorkBuddyVideoTool(videoTools, {
-        resolveCredential: async () => {
-          const live = current()
-          for (const region of REGION_KEYS) {
-            if (!regionEnabled(live, region)) continue
-            if (regionStateOf(live, region).videoToolEnabled !== true) continue
-            try {
-              return await stacks[region].store.resolve()
-            } catch {
-              continue
-            }
-          }
-          return undefined
-        },
-        listMediaModels: (credential, signal) => client.fetchMediaModels(credential, signal),
-        submitVideo: (credential, request, signal) => client.submitVideo(credential, request, signal),
-        pollVideoTask: (credential, taskId, signal) => client.pollVideoTask(credential, taskId, signal),
-        // 卡片上按模式钉住的模型。读 CURRENT 配置而不是注册时的快照，和上面
-        // resolveCredential 读活值同一个理由：用户可能在两次调用之间改偏好。
-        // 区域由凭据自己的登录域决定，所以「国内区钉了 kling、国际区没钉」
-        // 这种组合能各按各的来。
-        preferredVideoModel: (credential, tag) =>
-          regionStateOf(current(), regionOf(credential.domain)).preferredVideoModels?.[tag],
-        downloadVideo: (credential, url, signal) => client.downloadVideo(credential, url, signal),
-        logger: ctx.logger,
-      })
-      return
-    }
-    if (!wanted && disposeVideoTool !== undefined) {
-      disposeVideoTool()
-      disposeVideoTool = undefined
-    }
-  }
-  ctx.inject(['tools'], (toolsCtx) => {
-    videoTools = (toolsCtx as unknown as { tools?: ToolsServiceLike }).tools
-    if (videoTools === undefined) return
-    syncVideoTool(current())
-    toolsCtx.effect(() => () => {
-      disposeVideoTool?.()
-      disposeVideoTool = undefined
-      videoTools = undefined
-    })
+  // 视频工具：同一注册机，执行层是 submitVideo→pollVideoTask→downloadVideo。
+  const syncVideoTool = mountOptionalTool({
+    wanted: value => videoToolRegionOf(value) !== undefined,
+    register: tools => registerWorkBuddyVideoTool(tools, {
+      resolveCredential: toolCredential('videoToolEnabled'),
+      listMediaModels: (credential, signal) => client.fetchMediaModels(credential, signal),
+      submitVideo: (credential, request, signal) => client.submitVideo(credential, request, signal),
+      pollVideoTask: (credential, taskId, signal) => client.pollVideoTask(credential, taskId, signal),
+      preferredVideoModel: (credential, tag) =>
+        regionStateOf(current(), regionOf(credential.domain)).preferredVideoModels?.[tag],
+      downloadVideo: (credential, url, signal) => client.downloadVideo(credential, url, signal),
+      logger: ctx.logger,
+    }),
   })
 
   // Optional CLI route (`codebuddy_ask` + `/codebuddy`).
@@ -2588,7 +2866,11 @@ export function apply(ctx: Context, config: Config): void {
   ctx.inject(['sessionProjections'], (projectionCtx) => {
     const reader = (projectionCtx as unknown as { sessionProjections?: BridgeProjectionReader })
       .sessionProjections
-    if (reader === undefined || typeof reader.stateOf !== 'function') return
+    // Either read face will do: `snapshot` is the current one, `stateOf` the
+    // deprecated one a host older than DSH 0.2.2 may still be the only one
+    // offering. `cliDirectoryOf` below decides per call, so a host that gains
+    // `snapshot` in an upgrade starts using it without any code here changing.
+    if (reader === undefined || (typeof reader.snapshot !== 'function' && typeof reader.stateOf !== 'function')) return
 
     /**
      * The one place the projection key is spelled out.
@@ -2611,7 +2893,12 @@ export function apply(ctx: Context, config: Config): void {
     cliDirectoryOf = (session: unknown): string | null => {
       let state: unknown
       try {
-        state = reader.stateOf(session, WORKING_DIRECTORY_PROJECTION_KEY)
+        // `readProjectedState` prefers the documented read face (DSH 0.2.2+
+        // `snapshot`) and falls back to the deprecated `stateOf` only on a Host
+        // that has no `snapshot`. Both are synchronous and I/O-free; the only
+        // difference is that `stateOf` prints a deprecation warning once per
+        // key per process, which is why it is no longer the first choice.
+        state = readProjectedState(reader, session, WORKING_DIRECTORY_PROJECTION_KEY)
       } catch {
         // A projection reader that throws is treated as one that does not exist: the
         // header fallback below still produces a usable directory.
@@ -2684,6 +2971,11 @@ export function apply(ctx: Context, config: Config): void {
     return registerWorkBuddyStatusRoute(webCtx, {
     store: region => stacks[region].store,
     client,
+    // Issue #261: the deployer's trusted authorities, read at REQUEST time from
+    // the volatile config slot. Host and Origin halves both receive this same
+    // getter, so adding an authority takes effect without a plugin reload and the
+    // two gates can never disagree about the list within one request.
+    trustedHosts,
     // Verifies whether some OTHER local account is still accepted upstream, so
     // a refused credential can be answered with "switch accounts" instead of a
     // re-login instruction that would change nothing. Cached per account and
@@ -2735,14 +3027,11 @@ export function apply(ctx: Context, config: Config): void {
       sdk: turing,
       mode: async () => (await readDeviceSettings()).mode,
       /**
-       * 总开关走插件配置（`Config.deviceSdkEnabled`），不走设备设置文件。
-       *
-       * `read` 取的是 `current()`——也就是宿主交给 `apply()` 的那份活的引用，
-       * 所以 `ctx.settings.update` 写完它就能读到新值（`asVolatile` 会就地改）。
-       * 回 `undefined` 让卡片把开关标成不可用，而不是把它画成"关"。
+       * 总开关走插件配置（`Config.deviceSdkEnabled`），与 SDK 句柄的 `enabled`
+       * getter 共用同一个 `deviceSdkEnabled()`，因此勾选框与 probe 不会分叉。
        */
       enabled: {
-        read: async () => unwrapVolatile(config.deviceSdkEnabled) !== false,
+        read: async () => deviceSdkEnabled(),
         write: writeDeviceSdkEnabled,
       },
     }),
@@ -2814,6 +3103,15 @@ export function apply(ctx: Context, config: Config): void {
      */
     showCreditsInMainUi: region => regionStateOf(current(), region).showCreditsInMainUi !== false,
     /**
+     * The region's committed new-model-segment flag, read from the same config
+     * the card writes.
+     *
+     * `=== true`, the opposite reading to the line above and for the same reason
+     * `imageToolEnabled` uses it: this one is opt-IN, so a missing or unreadable
+     * value must mean "do not show it", never "assume the user wanted it".
+     */
+    showNewModelsInMainUi: region => regionStateOf(current(), region).showNewModelsInMainUi === true,
+    /**
      * Whether the model may call the image tool here. Read from the committed
      * value like the flag above, and deliberately `=== true`: an absent setting
      * is NOT consent to let the model spend.
@@ -2828,6 +3126,13 @@ export function apply(ctx: Context, config: Config): void {
      * happens to hold.
      */
     preferredVideoModels: region => regionStateOf(current(), region).preferredVideoModels ?? {},
+    /**
+     * The text-to-image model chosen per region, for the card's picker (issue
+     * #241). Read from the committed value like the switches above, so the
+     * picker shows what the TOOL will actually use rather than the browser's
+     * stale mirror of this namespace.
+     */
+    preferredImageModel: region => regionStateOf(current(), region).preferredImageModel ?? '',
     /**
      * Whether the optional CodeBuddy CLI route is mounted (`codebuddy_ask` tool
      * + `/codebuddy` command).
@@ -2848,6 +3153,11 @@ export function apply(ctx: Context, config: Config): void {
      */
     sidebarPanelEnabled: () => unwrapVolatile(current().sidebarPanel) === true,
     /**
+     * The card's refresh cadence, read live so a change takes effect on the
+     * next poll rather than on a plugin reload.
+     */
+    pollIntervalMs: () => pollIntervalOf(current()),
+    /**
      * The model / reasoning effort the optional CodeBuddy CLI route runs on.
      *
      * `cliBridge` is volatile, hence the unwrap; absent keys read as `''` —
@@ -2863,6 +3173,7 @@ export function apply(ctx: Context, config: Config): void {
      * rather than the one captured at mount.
      */
     dropForeignThinking: () => unwrapVolatile(current().dropForeignThinking) === true,
+    dropAllThinking: () => unwrapVolatile(current().dropAllThinking) === true,
     /**
      * What the last request had to drop, so the card can explain a turn that
      * arrived looking like working notes instead of leaving the user to conclude
@@ -2884,11 +3195,11 @@ export function apply(ctx: Context, config: Config): void {
      * token: the route passes only model ids and receives only outcomes.
      *
      * `quotaRefreshAtMs` is the region's nearest monthly refresh point, read from
-     * the SAME credit answer the card displays. It is the only cooldown this
-     * service ever states — an exhausted monthly resource that resets at a known
-     * time — so it is what makes "when can I use this again" answerable for an
-     * out-of-credit result. Every other limited outcome has no time anywhere, and
-     * the probe reports exactly that instead of inventing one.
+     * the SAME credit answer the card displays. It is recorded beside an
+     * out-of-credit result as upstream EVIDENCE, not as a recovery deadline:
+     * check-in and top-ups can replenish credits long before it, so the views
+     * name the replenishment action instead of rendering a countdown, and the
+     * pool does not release the account when the moment passes.
      */
     async probeModels(region, modelIds, options) {
       let credential
@@ -3063,24 +3374,31 @@ export function apply(ctx: Context, config: Config): void {
         // Skip the read entirely when the pool is off: the card renders no pool
         // section in that state, so N upstream requests per poll would be pure
         // waste (and cost, on the upstream's side).
-        if (!poolPreferencesOf(current(), region).enabled) return {}
+        if (region !== 'cn' || !poolPreferencesOf(current(), region).enabled) return {}
         const store = stacks[region].store
         const accounts = await store.accounts()
         const now = Date.now()
         const entries = await Promise.all(accounts.map(async account => {
-          // Serve from the cache while it is fresh. The card polls every 60
-          // seconds, but "did this account check in today" only changes when a
+          // Enterprise accounts do not support check-in; avoid that request.
+          if (account.enterprise === true) return undefined
+          // Serve from the cache while it is fresh. The card uses a configurable
+          // polling interval, but "did this account check in today" only changes when a
           // check-in runs or the day rolls over — so re-reading it on every
           // poll meant ~14,400 requests/day for a 10-account pool. A check-in
           // this plugin performs invalidates its own entry (see `checkin`).
+          //
+          // "Fresh" includes the local day (issue #232): the TTL alone would
+          // serve yesterday's reading across midnight, and the poll would then
+          // report an account as done on a day nobody claimed it.
           const cached = checkinStateCache[region]?.[account.id]
-          if (cached !== undefined && now - cached.atMs < CHECKIN_CACHE_MS) {
+          if (cached !== undefined && checkinReadingFresh(cached.atMs, now, CHECKIN_CACHE_MS)) {
             return [account.id, cached.checkedIn] as const
           }
           const credential = await store.credentialFor(account.id).catch(() => undefined)
           if (credential === undefined) return undefined
           const status = await client.fetchCheckinStatus(credential).catch(() => undefined)
-          if (status === undefined) return undefined
+          // Personal accounts can also have no active check-in campaign.
+          if (status === undefined || !status.active) return undefined
           checkinStateCache[region] = {
             ...checkinStateCache[region],
             [account.id]: { checkedIn: status.todayCheckedIn, atMs: now },
@@ -3105,7 +3423,9 @@ export function apply(ctx: Context, config: Config): void {
         const state = checkinStateCache[region] ?? {}
         const cached: Record<string, boolean> = {}
         for (const [accountId, entry] of Object.entries(state)) {
-          if (now - entry.atMs >= CHECKIN_CACHE_MS) continue
+          // Day-bounded as well as TTL-bounded (issue #232): a reading taken
+          // yesterday answers a different question than today's column asks.
+          if (!checkinReadingFresh(entry.atMs, now, CHECKIN_CACHE_MS)) continue
           cached[accountId] = entry.checkedIn
         }
         return cached
@@ -3227,7 +3547,12 @@ export function apply(ctx: Context, config: Config): void {
         if (state === undefined) return undefined
         // The denominator came with the state, so this runs on the card's poll
         // without enumerating the credential store (see `scopeSize`).
-        return summarizeAutoCheckin(state)
+        //
+        // Day-checked (issue #232): a finished day is not rewritten until the
+        // next tick, which can be up to `AUTO_CHECKIN_IDLE_MS` after midnight —
+        // reporting yesterday's progress as today's is how the card came to say
+        // 「今日：N 个全部已签」 while every row read 未签到.
+        return todaySummary(state, Date.now())
       },
       checkin: async region => {
         const rows = await checkinAllAccounts(
@@ -3241,6 +3566,10 @@ export function apply(ctx: Context, config: Config): void {
           if (row.status === 'failed') continue
           const cached = checkinStateCache[region]
           if (cached !== undefined) delete cached[row.accountId]
+        }
+        if (rows.some(row => row.status !== 'failed')) {
+          await poolMembersOf(region)
+          await applyPoolSelection(region)
         }
         return rows
       },
@@ -3450,10 +3779,11 @@ export function apply(ctx: Context, config: Config): void {
    * The region's nearest monthly quota refresh, or undefined when unknown.
    *
    * The monthly resource (`CapacityType 4`) is the one package that never
-   * expires and resets on a cycle, so its `refreshAtMs` is a real answer to
-   * "when can I use this again" after the quota runs out. The probe passes it
-   * through; a failure to read it is not an error, because a probe without a
-   * cooldown is still a useful probe.
+   * expires and resets on a cycle, so its `refreshAtMs` is the package's own
+   * schedule. It is handed to a probe as EVIDENCE to store beside an
+   * out-of-credit outcome — never as the moment the account becomes usable
+   * again, because check-in and top-ups can land first. A failure to read it is
+   * not an error: a probe that records no refresh point is still a useful probe.
    */
   const quotaRefreshOf = async (
     region: WorkBuddyRegion,
@@ -3587,11 +3917,10 @@ export function apply(ctx: Context, config: Config): void {
    * without fetching one.
    *
    * Credits are the ranking's second key, and they cost an upstream call per
-   * member. A chat request must never pay that: it happens on the hot path, and
-   * `fetchCredits` per member would turn one page of conversation into N extra
-   * requests. So the request path uses whatever the pool last read (the card's
-   * 60-second poll, a batch test, or a save) and simply skips the key when the
-   * snapshot is too old to speak for today's balances.
+   * member. Normal ranking reuses the last UI/check-in snapshot and omits stale
+   * balances rather than fetching all members for each chat. The separate,
+   * rate-limited recovery check reads only accounts with recorded credit
+   * failures; it does not refresh this whole-pool ranking snapshot.
    */
   const creditsSnapshot: Partial<Record<WorkBuddyRegion, ReadonlyMap<string, WorkBuddyPoolCredits>>> = {}
   /** How long a credits reading may steer routing. */
@@ -3605,9 +3934,9 @@ export function apply(ctx: Context, config: Config): void {
    * the probe store, plus the credits snapshot when it is fresh.
    *
    * The request path calls this on every chat completion, so it must not touch
-   * the network. `poolMembersOf` is the honest-but-expensive version (it fetches
-   * credits per member) and stays on the card's route, which is where those
-   * readings come from in the first place.
+   * the network. `poolMembersOf` refreshes all members on explicit UI/check-in
+   * paths. Before a request, `refreshDepletedPoolCredits` separately checks only
+   * recorded credit failures, at most once per minute, even with no card open.
    */
   async function localPoolMembers(region: WorkBuddyRegion): Promise<WorkBuddyPoolMember[]> {
     const accounts = await poolMemberAccounts(region)
@@ -3630,6 +3959,64 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /**
+   * Recover depleted members without blocking requests that already have a usable
+   * account. Concurrent callers share one balance read per region and minute.
+   * When every member is excluded, a caller may wait for recovery; disconnecting
+   * releases that caller without cancelling evidence needed by other requests.
+   * Positive readings update existing ranking balances without extending the
+   * lifetime of unrelated cached readings or overwriting a newer UI snapshot.
+   */
+  const depletedRefreshAt: Partial<Record<WorkBuddyRegion, number>> = {}
+  const depletedRefreshInFlight: Partial<Record<WorkBuddyRegion, Promise<void>>> = {}
+  async function refreshDepletedPoolCredits(region: WorkBuddyRegion, signal?: AbortSignal): Promise<void> {
+    if (!poolPreferencesOf(current(), region).enabled || signal?.aborted) return
+    const members = await localPoolMembers(region)
+    if (signal?.aborted) return
+    let task = depletedRefreshInFlight[region]
+    if (task === undefined && Date.now() >= (depletedRefreshAt[region] ?? 0)) {
+      const depleted = members.filter(member => member.probe?.outcome === 'out-of-credit')
+      if (depleted.length === 0) return
+      depletedRefreshAt[region] = Date.now() + 60_000
+      task = (async () => {
+        const readings = await Promise.all(depleted.map(async member => {
+          const credential = await stacks[region].store.credentialFor(member.account.id).catch(() => undefined)
+          if (credential === undefined) return undefined
+          const startedAtMs = Date.now()
+          const credits = await client.fetchCredits(credential).catch(() => undefined)
+          return credits === undefined ? undefined : { accountId: member.account.id, startedAtMs, total: credits.total, credits }
+        }))
+        const completed = readings.filter(reading => reading !== undefined)
+        await reconcilePoolCredits(region, completed)
+        const snapshot = creditsSnapshot[region]
+        if (snapshot !== undefined) {
+          const updated = new Map(snapshot)
+          for (const reading of completed) {
+            // A later whole-pool read wins over a recovery query started earlier.
+            if ((creditsSnapshotAt[region] ?? 0) <= reading.startedAtMs) updated.set(reading.accountId, reading.credits)
+          }
+          creditsSnapshot[region] = updated
+        }
+      })().catch((error: unknown) => {
+        ctx.logger.warn('dsh-connect-workbuddy: pool credit recovery failed', error)
+      }).finally(() => { delete depletedRefreshInFlight[region] })
+      depletedRefreshInFlight[region] = task
+    }
+    if (task === undefined || members.some(member => exclusionOf(member.probe, Date.now()) === undefined)) return
+    if (signal === undefined) return task
+    // Only the wait belongs to this request; the shared read can still help
+    // another request after this client disconnects. Always remove the listener.
+    await new Promise<void>(resolve => {
+      const finish = (): void => {
+        signal.removeEventListener('abort', finish)
+        resolve()
+      }
+      signal.addEventListener('abort', finish, { once: true })
+      if (signal.aborted) finish()
+      void task.then(finish, finish)
+    })
+  }
+
+  /**
    * Record a failure a LIVE request hit, so the NEXT request starts from a
    * usable account.
    *
@@ -3646,23 +4033,13 @@ export function apply(ctx: Context, config: Config): void {
    * sideline a good account over a bad body.
    *
    * The reset time comes from the upstream's own words — the 429 body carries
-   * 「将在 … 重置」 — which `cooldownOf` parses. When it states no time, the store's
-   * own short window applies rather than a guess at a long one.
+   * 「将在 … 重置」 — which `cooldownOf` parses. Transient failures with no stated
+   * time use the local short window; credit exhaustion requires balance evidence.
    *
-   * THE QUOTA REFRESH POINT IS PASSED IN, and it is not decoration. This path
-   * used to omit `quotaRefreshAtMs` while the PROBE path supplied it, so one
-   * `out-of-credit` failure got two different answers depending on which door it
-   * arrived through: the probe said "the quota refreshes on the 1st" (a time the
-   * billing side states outright) while a live chat failure said "30 minutes
-   * from now" — a window the account cannot possibly clear, so the pool put it
-   * back and paid another refused round trip. Worse, the write below combines
-   * with the stored record, and the stored refresh point was being LOST in the
-   * process (see {@link mergePoolProbe}).
-   *
-   * Reading it costs one `fetchCredits`, affordable here but not on every
-   * failure: it runs only for `out-of-credit`, where the refresh point is the one
-   * honest answer and there is no cheaper source. Failing to read it is not an
-   * error — the fallback still applies.
+   * The monthly package refresh is retained as upstream evidence, not as the
+   * earliest recovery date: check-in and purchases can replenish credits sooner.
+   * A later positive balance reading clears an older credit failure under the
+   * store lock, without overwriting failures recorded during the query.
    *
    * The upstream's text is persisted alongside the outcome so the card can name
    * the reason. It is REDACTED first because this message is a raw upstream body:
@@ -3796,12 +4173,15 @@ export function apply(ctx: Context, config: Config): void {
   async function poolMembersOf(region: WorkBuddyRegion): Promise<WorkBuddyPoolMember[]> {
     const store = stacks[region].store
     const accounts = await poolMemberAccounts(region)
-    const probes = await readPoolProbes(region)
+    const recordedProbes = await readPoolProbes(region)
+    const creditReadings: { accountId: string, startedAtMs: number, total: number }[] = []
     const rows = await Promise.all(accounts.map(async account => {
       const credential = await store.credentialFor(account.id).catch(() => undefined)
+      const startedAtMs = Date.now()
       const credits = credential === undefined
         ? undefined
         : await client.fetchCredits(credential).catch(() => undefined)
+      if (credits !== undefined) creditReadings.push({ accountId: account.id, startedAtMs, total: credits.total })
       return {
         account: {
           id: account.id,
@@ -3820,10 +4200,13 @@ export function apply(ctx: Context, config: Config): void {
               : { nearestExpiryMs: credits.nearestExpiryMs },
           },
         },
-        ...probes[account.id] === undefined ? {} : { probe: probes[account.id] as WorkBuddyPoolProbe },
         tokenExpiresAtMs: account.tokenExpiresAtMs,
       }
     }))
+    // 签到或充值后的正余额可以提前解除旧的月度等待记录；查询失败或仍为零时保留。
+    const probes = creditReadings.some(reading => recordedProbes[reading.accountId]?.outcome === 'out-of-credit')
+      ? await reconcilePoolCredits(region, creditReadings)
+      : recordedProbes
     // Remember the balances for the REQUEST path, which cannot afford to fetch
     // them (`localPoolMembers`). Written here because this is the one place the
     // pool pays for a credits reading — the card's poll and every batch test run
@@ -3835,7 +4218,10 @@ export function apply(ctx: Context, config: Config): void {
         .map(row => [row.account.id, row.credits as WorkBuddyPoolCredits]),
     )
     creditsSnapshotAt[region] = Date.now()
-    return rows
+    return rows.map(row => ({
+      ...row,
+      ...probes[row.account.id] === undefined ? {} : { probe: probes[row.account.id] as WorkBuddyPoolProbe },
+    }))
   }
 
   /**
@@ -3863,6 +4249,23 @@ export function apply(ctx: Context, config: Config): void {
    */
   const creditPositionOf = (config: Config, region: WorkBuddyRegion): WorkBuddyCreditPosition =>
     regionStateOf(config, region).creditPosition === 'stats' ? 'stats' : 'composer'
+
+  /**
+   * The card's refresh interval, coerced against the offered set.
+   *
+   * Coerced HERE rather than trusted from the config, for the same reason
+   * `resolveProbeInputTokens` coerces its own: a hand-edited `cordis.patch.yml`
+   * can carry any number, and `setInterval(…, 0)` would turn a display refresh
+   * into a busy loop against the upstream. An unrecognized value falls back to
+   * the default rather than to the smallest step — the safe direction for a
+   * setting whose whole purpose is bounding request volume.
+   */
+  const pollIntervalOf = (config: Config): number => {
+    const raw = unwrapVolatile(config.pollIntervalMs)
+    return typeof raw === 'number' && WORKBUDDY_POLL_INTERVALS_MS.includes(raw)
+      ? raw
+      : WORKBUDDY_DEFAULT_POLL_INTERVAL_MS
+  }
 
   const poolPreferencesOf = (config: Config, region: WorkBuddyRegion) => {
     const pool = regionStateOf(config, region).pool
@@ -4053,6 +4456,11 @@ export function apply(ctx: Context, config: Config): void {
         const cached = checkinStateCache[region]
         if (cached !== undefined) delete cached[row.accountId]
       }
+      // Refresh balance evidence and selection immediately after check-in.
+      if (rows.some(row => row.status !== 'failed')) {
+        await poolMembersOf(region)
+        await applyPoolSelection(region)
+      }
       // `scopeSize` is the count this attempt was measured against: pending
       // targets PLUS whatever the day already settled, which is the honest
       // denominator for "N of M" even after a membership edit.
@@ -4190,6 +4598,9 @@ export function apply(ctx: Context, config: Config): void {
       // The auto check-in switch lives in the same volatile region slot, so this
       // is also where turning it on or off takes effect — without a restart.
       syncAutoCheckin()
+      // 总开关同样是 volatile：不重挂，所以预热链要在这里跟随，否则关着启动的
+      // 进程打开开关后永远没有定时器（只有一次请求才偶尔取到 token）。
+      syncDeviceSdk()
     })
 
   // Initial wiring: selections, per-region catalogs from the saved state.
@@ -4216,11 +4627,15 @@ export function apply(ctx: Context, config: Config): void {
   })()
 
   let stopped = false
+  let heartbeatWrite: Promise<WorkBuddyHostHeartbeatOwner | undefined> | undefined
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     stopped = true
     for (const region of REGION_KEYS) void stacks[region].shim.close()
-    void clearHostHeartbeat()
+    // A write already in progress settles before its own receipt is removed.
+    // Startup failures that never wrote have no heartbeat to clear.
+    const owner = await heartbeatWrite
+    if (owner !== undefined) await clearHostHeartbeat(owner)
   })
 
   void Promise.all(REGION_KEYS.map(region => stacks[region].shim.ready))
@@ -4269,13 +4684,32 @@ export function apply(ctx: Context, config: Config): void {
             // looking at a working-notes turn, and a stale capture would make
             // that look like a broken toggle.
             dropForeignThinking: () => unwrapVolatile(current().dropForeignThinking) === true,
+            dropAllThinking: () => unwrapVolatile(current().dropAllThinking) === true,
+            // Route B: LIVE getter; see the shim's matching getter. Both use
+            // `current()` so the model shape and the header reader never
+            // disagree about whether the switch is on for a given request.
+            sessionConversationId: () => unwrapVolatile(current().sessionConversationId) === true,
             onForeignThinking: blocks => {
               latestForeignThinking = { blocks, atMs: Date.now() }
-              // Cross-provider blocks are dropped even when the switch is off.
-              // Name that edit in the log: it changes bytes the upstream would
-              // otherwise count, and the user may be looking for the reason
-              // their transcript lost the other provider's working notes.
-              if (unwrapVolatile(current().dropForeignThinking) !== true) {
+              // NAME THE REASON THAT ACTUALLY APPLIED.
+              //
+              // This callback fires for all three repairs, so the message has to
+              // be chosen by which one ran, not by which switches happen to be
+              // off. Testing only `dropForeignThinking !== true` meant a user who
+              // turned on the #213 redaction got a log line claiming a
+              // cross-provider switch (#163) — a different cause with a different
+              // fix, sending them to the wrong issue while the real reason (their
+              // own switch) went unmentioned.
+              if (unwrapVolatile(current().dropAllThinking) === true) {
+                ctx.logger.warn(
+                  `dsh-connect-workbuddy: dropped ${blocks.length} thinking block(s) `
+                  + 'before a WorkBuddy request because the reasoning-redaction switch is on; see issue #213',
+                )
+              } else if (unwrapVolatile(current().dropForeignThinking) !== true) {
+                // Cross-provider blocks are dropped even when the switch is off.
+                // Name that edit in the log: it changes bytes the upstream would
+                // otherwise count, and the user may be looking for the reason
+                // their transcript lost the other provider's working notes.
                 ctx.logger.warn(
                   `dsh-connect-workbuddy: dropped ${blocks.length} cross-provider thinking block(s) `
                   + 'before a WorkBuddy request (provider switch); see issue #163',
@@ -4377,7 +4811,11 @@ export function apply(ctx: Context, config: Config): void {
         // The host bundle is live: write a heartbeat so the status CLI can
         // report host health without a browser. Cleared on disposal; a stale
         // heartbeat after a crash is detected by PID in the reader.
-        void writeHostHeartbeat()
+        const logger = ctx.logger
+        heartbeatWrite = writeHostHeartbeat().catch((error: unknown) => {
+          logger.error('dsh-connect-workbuddy: host heartbeat write failed', error)
+          return undefined
+        })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-workbuddy: provider registration failed', error)
         return

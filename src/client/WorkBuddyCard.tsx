@@ -28,15 +28,21 @@ import { createElement as h } from 'react'
 import type { ErrorInfo, ReactElement, ReactNode } from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import {
+  nextRegionCnBase,
   nextRegionCreditPosition,
   nextRegionCreditsShown,
+  nextRegionNewModelsShown,
   nextRegionEnabled,
   nextRegionImageToolEnabled,
   nextRegionPreferredVideoModels,
   nextRegionVideoToolEnabled,
+  regionCnBaseOf,
   regionCreditsShownOf,
+  regionNewModelsShownOf,
   regionEnabledOf,
   regionImageToolEnabledOf,
+  nextRegionPreferredImageModel,
+  regionPreferredImageModelOf,
   regionPreferredVideoModelsOf,
   regionVideoToolEnabledOf,
   WORKBUDDY_ACCOUNTS_REFRESH_PATH,
@@ -53,6 +59,7 @@ import {
   toPersistedWorkBuddyModel,
   withWorkBuddyRegion,
   withWorkBuddyRegionFastDetail,
+  WORKBUDDY_POLL_INTERVALS_MS,
 } from '../status-paths.ts'
 import type {
   WorkBuddyCreditPosition,
@@ -64,7 +71,12 @@ import type {
   WorkBuddyWebSearchPath,
   WorkBuddyWebUsage,
 } from '../status-paths.ts'
-import { channelRejectContinueOf, cliBridgeEffortOf, cliBridgeEnabledOf, cliBridgeModelOf, cliBridgeRegionOrderOf, extraInjectedPrefixesOf, isFileContentionWriteError, sessionTitleOf, sidebarPanelEnabledOf, upstreamSwitchOf, writeAccountSlot, writeCliBridgeEnabled, writeCliBridgeEffort, writeCliBridgeModel, writeCliBridgeRegionOrder, writeRegionCreditPosition, writeRegionCreditsShown, writeRegionEnabled, writeRegionImageToolEnabled, writeRegionPreferredVideoModels, writeRegionVideoToolEnabled, writeRegionModels, writeSidebarPanelEnabled, writeUpstreamSwitch } from './account-selection.ts'
+import { channelRejectContinueOf, cliBridgeEffortOf, cliBridgeEnabledOf, cliBridgeModelOf, cliBridgeRegionOrderOf, extraInjectedPrefixesOf, isFileContentionWriteError, sessionTitleOf, sidebarPanelEnabledOf, upstreamSwitchOf, writeAccountSlot, writeCliBridgeEnabled, writeCliBridgeEffort, writeCliBridgeModel, writeCliBridgeRegionOrder, writeRegionCnBase, writeRegionCreditPosition, writeRegionCreditsShown, writeRegionNewModelsShown, writeRegionEnabled, writeRegionImageToolEnabled, writeRegionPreferredImageModel, writeRegionPreferredVideoModels, writeRegionVideoToolEnabled, writeRegionModels, writeSidebarPanelEnabled, writePollIntervalMs, pollIntervalMsOf, writeUpstreamSwitch } from './account-selection.ts'
+import { resolveCnGateway } from '../cn-gateway.ts'
+// The watermark-free model id is shared with the tool on purpose: if the picker
+// and the tool disagreed about which id means "no watermark", the card would
+// offer a choice the tool then silently ignores (issue #241).
+import { IMAGE_MODEL_NO_WATERMARK } from '../image-gen.ts'
 import { setSidebarPanelWanted } from './panel-switch.ts'
 import { AccountPool } from './AccountPool.tsx'
 import { DeviceSdkPanel } from './DeviceSdkPanel.tsx'
@@ -76,6 +88,10 @@ import { AccountTransfer } from './AccountTransfer.tsx'
 // rotation, imported rather than re-implemented: the rule has one definition
 // and one set of tests.
 import { createLatestWins } from '../account-pool.ts'
+// Issue #215: the budget tier the radios light up must be the tier the backend
+// derives, so it comes from the backend's own function rather than a second
+// copy of the rule in the browser.
+import { effectiveContextBudget } from '../catalog.ts'
 import { imageDefaultFor, nativeModalityOf } from '../native-modality.ts'
 import { defaultEffortFor, selectableEfforts } from '../default-effort.ts'
 import { selectPromoBadge, selectPromoMultiplier } from '../promo.ts'
@@ -83,7 +99,9 @@ import { busyIcon } from './busy-icon.tsx'
 import { promoBadgeColor, promoBadgeLabel, promoBadgeTooltip, uiLanguage } from './promo-badge.ts'
 import { inlineProbeReason } from './probe-reason.ts'
 import { remainingText } from './remaining.ts'
-import { WORKBUDDY_PLUGIN_ICON } from './icon.ts'
+import { availabilityLine } from './account-state.ts'
+import { IconStylePreference, PluginIcon } from './plugin-icon.tsx'
+import { updateStickyTabs } from './series-layout.ts'
 import { WORKBUDDY_CARD_CSS } from './styles.ts'
 import { searchReasonLabel, searchedView, signedOutNotice, signedOutText } from './searched-paths.ts'
 import type { Translate } from './searched-paths.ts'
@@ -105,20 +123,48 @@ export interface WorkBuddyCardInjected {
 }
 
 /**
- * Props delivered by the Plugin configuration slot.
+ * Which of the three surfaces this component is drawing.
  *
- * The slot keys this card registers against (`plugins.bundle.config` /
- * `plugins.row.config`) are not enumerated in the 0.1.7 `SlotMap` types —
- * they exist at runtime, but the shipped type table does not list them — so
- * the props are typed from the injected surface rather than
- * `PropsRuntime<'…'>`. The card also receives the host's `view`
- * ('summary' | 'page').
+ * - `card` — the collapsed plugin card on the Plugins page (`view` toggles it).
+ * - `page` — the optional sidebar panel's full page: the card with its own
+ *   back-to-conversation control.
+ * - `settings` — a section inside the Settings panel. The shell owns the panel
+ *   chrome (title, close button, scrolling column), so this surface drops BOTH
+ *   the collapse affordance and the back control; only the content remains.
+ *
+ * The three differ in chrome, never in data: the same stores, the same polling
+ * and the same four sub-tabs serve all of them, so a behaviour can never drift
+ * between surfaces.
+ */
+export type WorkBuddySurface = 'card' | 'page' | 'settings'
+
+/**
+ * Props delivered by the Plugin configuration slot / the Settings section.
+ *
+ * The slot keys this card registers against (`settings.section`, `main`,
+ * `sidebar.panellist`) are not enumerated in the 0.1.7 `SlotMap` types — they
+ * exist at runtime, but the shipped type table does not list them — so the
+ * props are typed from the injected surface rather than `PropsRuntime<'…'>`.
+ * The card also receives the host's `view` ('summary' | 'page') where the slot
+ * projects one.
  */
 export type WorkBuddyCardProps =
   Partial<WorkBuddyCardInjected>
-  & { view?: string; surface?: 'card' | 'page'; backToConversation?: () => void }
+  & { view?: string; surface?: WorkBuddySurface; backToConversation?: () => void }
 
-const POLL_INTERVAL_MS = 60_000
+/**
+ * The refresh cadence when the Host does not say.
+ *
+ * The Host answers with the SAVED interval on every document (see
+ * `pollIntervalMs`), and that is what the card actually arms — this constant is
+ * only the fallback for an older Host that cannot answer, so it stays a plain
+ * number rather than a second source of truth.
+ *
+ * It is NOT a module-level `POLL_INTERVAL_MS` any more: the value is a setting
+ * now, and a constant that the timer did not read would be exactly the kind of
+ * duplicate that drifts from the control it describes.
+ */
+const FALLBACK_POLL_INTERVAL_MS = 5 * 60_000
 
 /**
  * Retry cadence for a status read that FAILED.
@@ -132,6 +178,28 @@ const POLL_INTERVAL_MS = 60_000
  */
 const STATUS_RETRY_BASE_MS = 3_000
 const STATUS_RETRY_MAX_MS = 30_000
+
+/**
+ * The two codes the Host's loopback gate writes into a 403 body (issue #261).
+ *
+ * These are the ONLY 403 causes the card's usage route can produce: the gate
+ * runs before any handler (see `requireLoopback` in `src/web-status.ts`), so a
+ * 403 with a different or missing body means something else — an older Host, a
+ * proxy, a truncated response — and must keep the generic advice. Naming the
+ * cause here is what lets the card say "signing in again will not help" instead
+ * of the generic (and, for this failure, false) "sign back in to WorkBuddy".
+ *
+ * `message` stays `HTTP 403` regardless: that string is the existing diagnostic
+ * contract for `row.usageErrorHint` / `row.requestFailedHint` and is asserted by
+ * tests. The gate code is carried in a SEPARATE state, not folded into it.
+ */
+type GateRefusal = 'host-not-trusted' | 'origin-not-trusted'
+
+function gateRefusalOf(value: unknown): GateRefusal | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const code = (value as { error?: unknown }).error
+  return code === 'host-not-trusted' || code === 'origin-not-trusted' ? code : undefined
+}
 
 /**
  * The reasoning tiers the local CodeBuddy CLI accepts for its `--effort` flag.
@@ -391,22 +459,30 @@ function dotStyle(status: WorkBuddyWebUsage['status']): Record<string, string> {
  * The sentence a probe result gets, and how it should be coloured.
  *
  * The cooldown wording is the part that had to be got right. The upstream names
- * a "use again" time in three situations: a `Retry-After` header, the reset
- * sentence it writes into its own failure BODY (where this service actually
- * puts it — its 429s carry no rate-limit header at all), or an exhausted
- * monthly quota whose refresh point it declares. So a limited result WITHOUT
- * any stated time must say that plainly. Substituting a locally invented
- * countdown would be the single most misleading thing this feature could do: it
- * would look like an upstream answer while being a guess, and the user would
- * wait for a moment that means nothing.
+ * a "use again" time in two situations that describe a WAIT: a `Retry-After`
+ * header, and the reset sentence it writes into its own failure BODY (where this
+ * service actually puts it — its 429s carry no rate-limit header at all). So a
+ * limited result WITHOUT either must say that plainly. Substituting a locally
+ * invented countdown would be the single most misleading thing this feature
+ * could do: it would look like an upstream answer while being a guess, and the
+ * user would wait for a moment that means nothing.
+ *
+ * `out-of-credit` is deliberately NOT in that list any more. The monthly package
+ * refresh point is a fact about the PACKAGE's cycle, not the earliest moment the
+ * account can serve: check-in and top-ups replenish credits whenever they land.
+ * Rendering it as a countdown told users to wait three weeks for credits that
+ * could arrive today, so this row now borrows the pool's replenishment wording
+ * from `availabilityLine` — one rule for the account row and the model row, so
+ * the two cannot print different stories about the same measurement.
  */
 /**
  * ` · 约 1 小时后` for a future instant, or `''` when there is none.
  *
- * Kept beside {@link probeResultView} rather than inlined three times so the
- * "append only when non-empty" rule cannot drift between the two limited
- * outcomes. The absolute instant stays the primary text: it is the upstream's
- * own answer, and the relative form is a convenience derived from it.
+ * Kept beside {@link probeResultView} rather than inlined so the "append only
+ * when non-empty" rule cannot drift between the two outcomes that still carry a
+ * stated WAIT (rate-limited, model-busy). The absolute instant stays the primary
+ * text: it is the upstream's own answer, and the relative form is a convenience
+ * derived from it.
  */
 function retrySuffix(t: Translate, untilMs: number | undefined, nowMs: number): string {
   if (untilMs === undefined) return ''
@@ -492,13 +568,10 @@ function probeResultView(
         tone: 'warn',
       }
     case 'out-of-credit':
-      // Only a quota-reset answer is a real time; without one, the honest text
-      // is the same "no time given" the rate-limit branch uses.
+      // The stored monthly refresh is not an earliest recovery date. Reuse the
+      // pool wording; a model result has no account-specific check-in evidence.
       return {
-        text: result.retryAtMs === undefined
-          ? t('row.probeOutOfCreditUnknown')
-          : t('row.probeOutOfCreditAt', { at: formatDate(result.retryAtMs) })
-            + retrySuffix(t, result.retryAtMs, nowMs),
+        text: `✗ ${availabilityLine(t, { probe: result }, nowMs)}`,
         tone: 'bad',
       }
     case 'credential-rejected': return { text: t('row.probeCredentialRejected'), tone: 'bad' }
@@ -604,11 +677,15 @@ export function WorkBuddyCard(props: WorkBuddyCardProps) {
 function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation }: WorkBuddyCardProps) {
   if (t === undefined) throw new Error('WorkBuddy plugin card requires its translation function')
   const pageSurface = surface === 'page'
+  // The Settings shell owns the panel chrome, so this surface is content only:
+  // no collapse header (the reader arrived at a page, not a card) and no back
+  // control (there is no conversation panel to go back to behind a dialog).
+  const settingsSurface = surface === 'settings'
   // A page surface is always expanded; only the card chrome toggles. The
   // collapse button is not rendered in page mode, so `setCardOpen` is unused there
   // — keeping a single `open` value lets the polling effects stay untouched.
   const [cardOpen, setCardOpen] = useState(view === 'page')
-  const open = pageSurface || cardOpen
+  const open = pageSurface || settingsSurface || cardOpen
   /** The region whose tab is on screen; each tab is its own provider stack. */
   const [activeRegion, setActiveRegion] = useState<WorkBuddyWebRegion>('cn')
   /**
@@ -624,6 +701,17 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * appear before anything billing-side has answered.
    */
   const [statusByRegion, setStatusByRegion] = useState<Partial<Record<WorkBuddyWebRegion, WorkBuddyWebUsage>>>({})
+  /**
+   * The Host's loopback gate refused THIS card's own request (403, issue #261).
+   *
+   * Card-level, not per-region: the gate refuses every plugin route before any
+   * handler runs, so one flag covers both tabs. It is the two codes from
+   * `gateRefusalOf`, not a boolean — the remedies differ (Host authority vs a
+   * foreign page), so the copy has to say which one it is. Kept out of
+   * `statusByRegion` because a refusal is a property of the REQUEST, not of a
+   * region's account state, and a later successful read clears it.
+   */
+  const [gateRefused, setGateRefused] = useState<GateRefusal | undefined>(undefined)
   /**
    * Which of the card's three sections is on screen.
    *
@@ -695,6 +783,15 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    */
   const [togglingCredits, setTogglingCredits] = useState<WorkBuddyWebRegion | undefined>(undefined)
   /**
+   * Which region's new-model-segment flag is being written right now.
+   *
+   * Tracked separately from {@link togglingCredits} for the same reason those
+   * are separate from `togglingRegion`: they are different fields of one region
+   * slot, so one in-flight write must not disable the other control while both
+   * stay serialized against the SAVE writers.
+   */
+  const [togglingNewModels, setTogglingNewModels] = useState<WorkBuddyWebRegion | undefined>(undefined)
+  /**
    * Which video-model pin is being written right now: the tag string, or
    * undefined.
    *
@@ -703,6 +800,14 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * same region slot, so one in-flight write must not disable the other control.
    */
   const [pinningVideoModel, setPinningVideoModel] = useState<string | undefined>(undefined)
+  /**
+   * The image-model picker's in-flight marker (issue #241).
+   *
+   * Separate from {@link pinningVideoModel} for the same reason that one is
+   * separate from {@link togglingCredits}: the two write different fields of the
+   * same region slot, so one pending write must not disable the other control.
+   */
+  const [pinningImageModel, setPinningImageModel] = useState<boolean>(false)
   /**
    * The OPTIONAL CodeBuddy CLI route switch (global: one switch, one budget).
    *
@@ -719,6 +824,18 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    */
   const [sidebarPanelOn, setSidebarPanelOn] = useState<boolean | undefined>(undefined)
   const [sidebarPanelBusy, setSidebarPanelBusy] = useState(false)
+  /** This card's own successful write of the refresh interval, if any. */
+  const [pollIntervalOn, setPollIntervalOn] = useState<number | undefined>(undefined)
+  const [pollIntervalBusy, setPollIntervalBusy] = useState(false)
+  /**
+   * The CN gateway editor's draft (issue #220). `undefined` = "not edited", so
+   * the field shows the SAVED value and a background refresh cannot overwrite
+   * what the user is typing — the same rule the model drafts follow.
+   */
+  const [cnBaseDraft, setCnBaseDraft] = useState<string | undefined>(undefined)
+  const [cnBaseSaving, setCnBaseSaving] = useState(false)
+  const [cnBaseError, setCnBaseError] = useState<string | undefined>(undefined)
+  const [cnBaseNotice, setCnBaseNotice] = useState<string | undefined>(undefined)
   /**
    * The quick-adjust pins of the CLI route (model, effort, region order) made
    * by THIS card instance.
@@ -752,6 +869,8 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
   const [sessionTitleBusy, setSessionTitleBusy] = useState(false)
   const [channelRejectContinueOn, setChannelRejectContinueOn] = useState<boolean | undefined>(undefined)
   const [channelRejectContinueBusy, setChannelRejectContinueBusy] = useState(false)
+  const [dropAllThinkingOn, setDropAllThinkingOn] = useState<boolean | undefined>(undefined)
+  const [dropAllThinkingBusy, setDropAllThinkingBusy] = useState(false)
   /**
    * Probe results, keyed by region then model id.
    *
@@ -843,6 +962,10 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     // Claimed BEFORE the fetch: any request that starts later supersedes this
     // one, even if this one's response arrives after it.
     const stale = usageGuard.current.begin(region)
+    // The 403 gate cause, if this response carried one. Applied only when this
+    // request is still the freshest, below — a stale answer must not set (or
+    // clear) a card-level flag that a newer request owns.
+    let gateCause: GateRefusal | undefined
     try {
       const response = await fetch(withWorkBuddyRegion(WORKBUDDY_USAGE_PATH, region), {
         headers: { accept: 'application/json' },
@@ -850,11 +973,22 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
         ...signal === undefined ? {} : { signal },
       })
       const value: unknown = await response.json().catch(() => undefined)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok) {
+        // The loopback gate answers 403 with a STRUCTURED cause in the body
+        // (`host-not-trusted` / `origin-not-trusted`). `message` stays `HTTP 403`
+        // for the existing error contract; the cause is carried separately so
+        // the render can replace the generic (and here false) "sign back in"
+        // advice with the one thing that actually helps. Any other 403 keeps
+        // the generic path — see `gateRefusalOf`.
+        gateCause = gateRefusalOf(value)
+        throw new Error(`HTTP ${response.status}`)
+      }
       const usage = value as WorkBuddyWebUsage
       // Superseded while in flight: applying now would clobber a newer snapshot.
       if (stale()) return undefined
       if (mounted.current && signal?.aborted !== true) {
+        // A read that landed proves the gate is no longer refusing this card.
+        setGateRefused(undefined)
         setStatusByRegion(prev => ({ ...prev, [region]: usage }))
       }
       return usage
@@ -863,6 +997,7 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
       // a newer successful snapshot with an error banner.
       if (stale()) return undefined
       if (mounted.current && signal?.aborted !== true) {
+        setGateRefused(gateCause)
         const message = error instanceof Error ? error.message : t('row.requestFailed')
         // Do NOT collapse the region into the union's `{ status: 'error' }`
         // variant when we already have data. That variant carries NO fields —
@@ -1002,6 +1137,22 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * has to say behind a tab.
    */
   const signedIn = status.status === 'signed-in'
+  /**
+   * The refresh cadence to arm, from the Host's answer.
+   *
+   * Read off the ACTIVE region's document, which is the one the timer refreshes.
+   * An absent or unrecognized value falls back to 5 minutes — the same coercion
+   * the Host applies, so a hand-edited profile cannot make the card poll faster
+   * than the setting allows.
+   */
+  const pollIntervalMs = (() => {
+    // `in` rather than a plain read: the union's `{ status: 'error' }` variant
+    // carries no data at all, and a failed re-read must not decide the cadence.
+    const raw = 'pollIntervalMs' in status ? status.pollIntervalMs : undefined
+    return typeof raw === 'number' && WORKBUDDY_POLL_INTERVALS_MS.includes(raw)
+      ? raw
+      : FALLBACK_POLL_INTERVAL_MS
+  })()
 
   /**
    * Whether the ACTIVE region knows of any account at all.
@@ -1023,12 +1174,15 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     // account list is the real precondition for wanting a refresh.
     if (!open || !hasAccounts) return
     const controller = new AbortController()
-    const timer = window.setInterval(() => { void refreshUsage(activeRegion, controller.signal) }, POLL_INTERVAL_MS)
+    const timer = window.setInterval(
+      () => { void refreshUsage(activeRegion, controller.signal) },
+      pollIntervalMs,
+    )
     return () => {
       window.clearInterval(timer)
       controller.abort()
     }
-  }, [open, activeRegion, refreshUsage, status.status])
+  }, [open, activeRegion, refreshUsage, status.status, pollIntervalMs])
 
   /**
    * 设备头设置：卡片打开时读一次。
@@ -1197,6 +1351,21 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
   }
 
   /**
+   * Whether this region's composer pill may show its "· N 新模型" segment.
+   *
+   * Host answer first, settings mirror second — same measured reason as
+   * {@link creditsShownOn}. Both sources read this flag OPT-IN (`=== true`):
+   * "new" means first seen by THIS machine, so on a fresh install it would
+   * announce the entire roster, and an absent value must not become consent.
+   * See `showNewModelsInMainUi` in the schema.
+   */
+  const newModelsShownOn = (item: WorkBuddyWebRegion): boolean => {
+    const usage = statusByRegion[item] as { showNewModelsInMainUi?: unknown } | undefined
+    if (typeof usage?.showNewModelsInMainUi === 'boolean') return usage.showNewModelsInMainUi
+    return regionNewModelsShownOf(settingsScope?.getSnapshot().value, item)
+  }
+
+  /**
    * Whether the model may call the image tool in this region.
    *
    * Read off the Host's answer first, like {@link creditsShownOn} and for the
@@ -1240,6 +1409,21 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
       if (typeof pinned === 'string') return pinned
     }
     return regionPreferredVideoModelsOf(settingsScope?.getSnapshot().value, item)[tag] ?? ''
+  }
+
+  /**
+   * The text-to-image model this region generates with, or `''` for "follow the
+   * catalog" (issue #241).
+   *
+   * Same read order as {@link preferredVideoModelOf} and for the same measured
+   * reason: the Host's answer first, because this namespace's browser mirror is
+   * stale on the affected deployments, and a picker rendering the mirror alone
+   * would show a watermark-free choice the tool does not honour.
+   */
+  const preferredImageModelOf = (item: WorkBuddyWebRegion): string => {
+    const usage = statusByRegion[item] as { preferredImageModel?: unknown } | undefined
+    if (typeof usage?.preferredImageModel === 'string') return usage.preferredImageModel
+    return regionPreferredImageModelOf(settingsScope?.getSnapshot().value, item)
   }
 
   /**
@@ -1341,6 +1525,29 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     }
   }
 
+  const toggleNewModels = async (item: WorkBuddyWebRegion, shown: boolean): Promise<void> => {
+    if (settingsScope === undefined) return
+    setTogglingNewModels(item)
+    try {
+      const regions = nextRegionNewModelsShown(settingsScope.getSnapshot().value, item, shown) as Record<string, unknown>
+      const slot = regions[item]
+      await writeRegionNewModelsShown(
+        settingsScope,
+        item,
+        shown,
+        typeof slot === 'object' && slot !== null ? slot as Record<string, unknown> : {},
+      )
+      // Re-read for the same measured reason as `toggleCredits`: the checkbox
+      // renders the Host's answer, and the browser mirror is stale for this
+      // namespace on the affected deployments.
+      await refreshUsage(item)
+    } catch (error: unknown) {
+      if (mounted.current) setAccountError(error instanceof Error ? error.message : t('row.requestFailed'))
+    } finally {
+      if (mounted.current) setTogglingNewModels(undefined)
+    }
+  }
+
   const toggleCredits = async (item: WorkBuddyWebRegion, shown: boolean): Promise<void> => {
     if (settingsScope === undefined) return
     setTogglingCredits(item)
@@ -1425,6 +1632,49 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * see `panel-switch.ts`. Publishing only AFTER the write is verified keeps the
    * two from disagreeing: the row never appears for a value the Host refused.
    */
+  /**
+   * The refresh interval, read from the status document first and the settings
+   * snapshot second.
+   *
+   * The document is the fresher of the two (the Host answers with the value it
+   * actually stored), but the settings snapshot is what a save is verified
+   * against, and it is also the only thing available before the first document
+   * lands. Reading both, in that order, means the picker never shows a value the
+   * timer is not using.
+   */
+  const pollIntervalValue = (): number => {
+    // This card's own successful write wins: it is the only source that is
+    // certain to be current the instant a save returns, while the settings
+    // mirror is documented as unreliable for this namespace.
+    if (pollIntervalOn !== undefined) return pollIntervalOn
+    const fromSettings = pollIntervalMsOf(settingsScope?.getSnapshot().value)
+    // Then the Host's answer, which is what the TIMER is actually using — a
+    // picker showing anything else would be describing a cadence nobody runs.
+    if ('pollIntervalMs' in status
+      && typeof status.pollIntervalMs === 'number'
+      && WORKBUDDY_POLL_INTERVALS_MS.includes(status.pollIntervalMs)) {
+      return status.pollIntervalMs
+    }
+    return fromSettings
+  }
+
+  const changePollInterval = async (intervalMs: number): Promise<void> => {
+    if (settingsScope === undefined) return
+    setPollIntervalBusy(true)
+    try {
+      await writePollIntervalMs(settingsScope, intervalMs)
+      if (mounted.current) setPollIntervalOn(intervalMs)
+      // Re-read so the new cadence is visible in the very document the timer
+      // will next read — a save that only changed local state would leave the
+      // card polling at the OLD interval until the next unrelated refresh.
+      await refreshUsage(activeRegion)
+    } catch (error: unknown) {
+      if (mounted.current) setAccountError(error instanceof Error ? error.message : t('row.requestFailed'))
+    } finally {
+      if (mounted.current) setPollIntervalBusy(false)
+    }
+  }
+
   const toggleSidebarPanel = async (enabled: boolean): Promise<void> => {
     if (settingsScope === undefined) return
     setSidebarPanelBusy(true)
@@ -1479,6 +1729,19 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
   }
 
   /**
+   * The reasoning-redaction switch (issue #213).
+   *
+   * Same three-level resolution as every other switch: this card's own verified
+   * write, then the committed snapshot. No Host mirror, because this one has no
+   * status-document field — it does not change any number the card displays.
+   */
+  const dropAllThinkingValue = (): boolean => {
+    if (dropAllThinkingOn !== undefined) return dropAllThinkingOn
+    const raw = settingsScope?.getSnapshot().value as Record<string, unknown> | undefined
+    return raw?.['dropAllThinking'] === true
+  }
+
+  /**
    * Flip one upstream-identity switch.
    *
    * No `refreshUsage` afterwards, unlike the CLI switch: these change the shape
@@ -1487,7 +1750,7 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * stall #131 was about) for a number that cannot have moved.
    */
   const toggleUpstreamSwitch = async (
-    field: 'usageIdentity' | 'keepPromptLast' | 'sessionTitle' | 'channelRejectContinue',
+    field: 'usageIdentity' | 'keepPromptLast' | 'sessionTitle' | 'channelRejectContinue' | 'dropAllThinking',
     enabled: boolean,
   ): Promise<void> => {
     if (settingsScope === undefined) return
@@ -1495,12 +1758,16 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
       ? setUsageIdentityBusy
       : field === 'keepPromptLast'
         ? setKeepPromptLastBusy
-        : field === 'sessionTitle' ? setSessionTitleBusy : setChannelRejectContinueBusy
+        : field === 'sessionTitle'
+          ? setSessionTitleBusy
+          : field === 'channelRejectContinue' ? setChannelRejectContinueBusy : setDropAllThinkingBusy
     const setOwn = field === 'usageIdentity'
       ? setUsageIdentityOn
       : field === 'keepPromptLast'
         ? setKeepPromptLastOn
-        : field === 'sessionTitle' ? setSessionTitleOn : setChannelRejectContinueOn
+        : field === 'sessionTitle'
+          ? setSessionTitleOn
+          : field === 'channelRejectContinue' ? setChannelRejectContinueOn : setDropAllThinkingOn
     setBusy(true)
     try {
       // `sessionTitle` and `channelRejectContinue` are the two switches whose
@@ -1700,6 +1967,38 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
       if (mounted.current) setAccountError(error instanceof Error ? error.message : t('row.requestFailed'))
     } finally {
       if (mounted.current) setPinningVideoModel(undefined)
+    }
+  }
+
+  /**
+   * Pick (or clear) this region's text-to-image model (issue #241).
+   *
+   * `undefined` means "follow the catalog": the tool then takes the group's
+   * first model, which is the watermarked-but-cheaper one. Both directions go
+   * through the same landed-checked write as the video pin and then re-read the
+   * Host — a choice that reverted silently would leave the user believing their
+   * images come out watermark-free when the tool still uses the other model.
+   */
+  const pinImageModel = async (
+    item: WorkBuddyWebRegion,
+    modelId: string | undefined,
+  ): Promise<void> => {
+    if (settingsScope === undefined) return
+    setPinningImageModel(true)
+    try {
+      const regions = nextRegionPreferredImageModel(settingsScope.getSnapshot().value, item, modelId) as Record<string, unknown>
+      const slot = regions[item]
+      await writeRegionPreferredImageModel(
+        settingsScope,
+        item,
+        modelId,
+        typeof slot === 'object' && slot !== null ? slot as Record<string, unknown> : {},
+      )
+      await refreshUsage(item)
+    } catch (error: unknown) {
+      if (mounted.current) setAccountError(error instanceof Error ? error.message : t('row.requestFailed'))
+    } finally {
+      if (mounted.current) setPinningImageModel(false)
     }
   }
 
@@ -1949,11 +2248,30 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     })
   }
 
-  const setContextBudget = (modelId: string, budget: number): void => {
-    editDraft(current => ({
-      ...current,
-      contextBudgets: { ...current.contextBudgets, [modelId]: budget },
-    }))
+  /**
+   * Set one model's DSH context budget, or CLEAR it.
+   *
+   * `undefined` means "no cap — use the model's native window", and it is
+   * written as the ABSENCE of the key rather than as a stored number equal to
+   * the window. That distinction is the whole of issue #215: a stored
+   * `{ id: 1000000 }` and an absent entry both resolve to 1,000,000 today, but
+   * only the absent one keeps following the model if the upstream ever raises
+   * its window. It is also what makes the "native" radio mean one thing —
+   * "no budget" — instead of sometimes meaning "a budget that happens to equal
+   * the window".
+   *
+   * The key is DELETED rather than assigned `undefined`: an explicit
+   * `undefined` survives `structuredClone` and the settings write path's strict
+   * JSON codec rejects the whole save (see `setDefaultThinkingEffort`, which
+   * follows the same rule for the same reason).
+   */
+  const setContextBudget = (modelId: string, budget: number | undefined): void => {
+    editDraft(current => {
+      const next = { ...current.contextBudgets }
+      if (budget === undefined) delete next[modelId]
+      else next[modelId] = budget
+      return { ...current, contextBudgets: next }
+    })
   }
 
   /**
@@ -2197,27 +2515,6 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    */
   const sweepTpsEnabledModels = (): void => {
     void measureTpsFor(visibleModels.filter(model => activeEnabledIds.has(model.id)).map(model => model.id))
-  }
-
-  /**
-   * Sweep EVERY model in the region's live catalog, enabled or not.
-   *
-   * Deliberately the whole VISIBLE catalog and nothing else: those are the ids
-   * the host can validate against its own catalog, so this cannot spend credit
-   * on an id that only exists in a config file.
-   */
-  const sweepAllModels = (): void => {
-    void sweepModels(visibleModels.map(model => model.id))
-  }
-
-  /**
-   * Sweep speed for the WHOLE visible catalog.
-   *
-   * Same rule as {@link sweepAllModels}: the visible catalog only, because those
-   * are the ids the host can validate against its own roster.
-   */
-  const sweepTpsAllModels = (): void => {
-    void measureTpsFor(visibleModels.map(model => model.id))
   }
 
   const saveModels = async (): Promise<void> => {
@@ -2581,6 +2878,66 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
         </span>
       </div>
     )
+  /**
+   * The image-model picker (issue #241).
+   *
+   * Only on the CN tab, and only once the image tool is authorized there: the
+   * watermark-free model has no route on the international gateway (measured
+   * 2026-11-12: `hunyuan-image-v3.0` → 400 / 14401 route config not found), so
+   * offering it there would be a button that can only fail. Showing the picker
+   * where the tool cannot be called at all would invite a decision that changes
+   * nothing, same rule as `videoModelPreference`.
+   *
+   * The watermark-free entry is NOT in this region's catalog — it is the
+   * official CLI's own hard-coded fallback — so it is appended here rather than
+   * read from `activeMedia`. Everything about the cost lives in the hint: a user
+   * who only wants "no watermark" must not have to discover the price tag after
+   * spending 11.1 credits.
+   */
+  const imageModelPreference = activeRegion !== 'cn'
+    // `activeRegion` is provably 'cn' past the first line, so reading the switch
+    // and the stored choice through it cannot disagree with the tab being drawn.
+    || !(activeRegionOn && imageToolOn(activeRegion))
+    || activeMedia === undefined
+    ? null
+    : (() => {
+        const picked = preferredImageModelOf(activeRegion)
+        const options: { readonly id: string, readonly name: string }[] = [
+          // The catalog's own text-to-image entries first, in catalog order.
+          ...activeMedia
+            .filter(model => model.tags.includes('text-to-image'))
+            .map(model => ({ id: model.id, name: model.name })),
+          // Then the watermark-free one, unless the catalog already lists it.
+          ...activeMedia.some(model => model.id === IMAGE_MODEL_NO_WATERMARK)
+            ? []
+            : [{ id: IMAGE_MODEL_NO_WATERMARK, name: t('row.imageModelWatermarkFree') }],
+        ]
+        if (options.length < 2) return null
+        return (
+          <div className="dsm-workbuddy-pref dsm-workbuddy-media">
+            <span className="dsm-workbuddy-pref-copy">
+              <span className="dsm-workbuddy-pref-label">{t('row.imageModelLabel')}</span>
+              <span className="dsm-workbuddy-pref-hint">{t('row.imageModelHint')}</span>
+              <label className="dsm-workbuddy-media-row">
+                <select
+                  className="dsm-workbuddy-image-model-select"
+                  value={options.some(option => option.id === picked) ? picked : ''}
+                  disabled={!canWrite || saving || poolBusy || pinningImageModel}
+                  onChange={(event: { target: { value: string } }) => {
+                    const next = event.target.value
+                    void pinImageModel(activeRegion, next === '' ? undefined : next)
+                  }}
+                >
+                  <option value="">{t('row.imageModelDefault')}</option>
+                  {options.map(option => (
+                    <option key={option.id} value={option.id}>{option.name}</option>
+                  ))}
+                </select>
+              </label>
+            </span>
+          </div>
+        )
+      })()
   const mediaModelsPreference = (
     <div className="dsm-workbuddy-pref dsm-workbuddy-media">
       <span className="dsm-workbuddy-pref-copy">
@@ -2668,22 +3025,187 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    * NOT gated on the active tab's provider: the row is a property of the whole
    * plugin, not of one region, and a signed-out card can still turn it on.
    */
+  /**
+   * The CN gateway override editor (issue #220).
+   *
+   * A DRAFT + explicit Save, unlike the switches above it: a host name is typed,
+   * so committing per keystroke would write `https://w`, `https://wb`, … — six
+   * settings writes and six `warn` log lines for one word. The switches commit on
+   * the click precisely because a click IS a complete statement; a text field is
+   * not.
+   *
+   * CN only. The international gateways follow the credential's own brand domain
+   * (`workbuddy.ai` / `codebuddy.ai`), where an override against a host of a
+   * DIFFERENT brand is rejected by the upstream — there is no "equivalent host"
+   * to fall back to, so the control is absent on that tab rather than present and
+   * unusable.
+   *
+   * The draft is validated HERE and not by the Host: the Host falls back to the
+   * built-in gateway and logs, which keeps a running process correct but tells a
+   * half-attending user nothing. Refusing the save with the specific rule it
+   * broke ("not https" vs "not a CN brand") is what makes the setting findable.
+   */
+  const cnBaseSaved = regionCnBaseOf(settingsScope?.getSnapshot().value, 'cn')
+  const cnBaseDraftValue = cnBaseDraft ?? cnBaseSaved
+  const cnBaseDirty = cnBaseDraft !== undefined && cnBaseDraft.trim() !== cnBaseSaved.trim()
+  const cnBasePreview = resolveCnGateway(cnBaseDraftValue)
+
+  const saveCnBase = async (): Promise<void> => {
+    if (settingsScope === undefined || cnBaseSaving) return
+    const resolved = cnBasePreview
+    if (!resolved.ok) {
+      // Worded per rule, in the block itself: a single "invalid" would leave the
+      // user guessing which of the three checks their value failed.
+      setCnBaseError(
+        resolved.reason === 'malformed'
+          ? t('row.cnBaseInvalidMalformed')
+          : resolved.reason === 'insecure' ? t('row.cnBaseInvalidInsecure') : t('row.cnBaseInvalidHost'),
+      )
+      return
+    }
+    setCnBaseSaving(true)
+    setCnBaseError(undefined)
+    try {
+      const next = resolved.overridden ? resolved.base : ''
+      await writeRegionCnBase(
+        settingsScope,
+        'cn',
+        next,
+        nextRegionCnBase(settingsScope.getSnapshot().value, 'cn', next),
+      )
+      if (mounted.current) {
+        setCnBaseDraft(undefined)
+        setCnBaseNotice(t(next === '' ? 'row.cnBaseCleared' : 'row.cnBaseSaved'))
+      }
+      await refreshUsage('cn')
+    } catch (error: unknown) {
+      if (mounted.current) setCnBaseError(error instanceof Error ? error.message : t('row.requestFailed'))
+    } finally {
+      if (mounted.current) setCnBaseSaving(false)
+    }
+  }
+
+  const cnBasePreference = activeRegion !== 'cn'
+    ? null
+    : (
+      <div className="dsm-workbuddy-cnbase" title={t('row.cnBaseHint')}>
+        <label className="dsm-workbuddy-cnbase-row">
+          <span className="dsm-workbuddy-pref-copy">
+            <span className="dsm-workbuddy-pref-label">{t('row.cnBaseLabel')}</span>
+            <span className="dsm-workbuddy-pref-hint">{t('row.cnBaseHint')}</span>
+          </span>
+          <input
+            type="url"
+            className="dsm-workbuddy-cnbase-input"
+            value={cnBaseDraftValue}
+            placeholder={t('row.cnBasePlaceholder')}
+            disabled={!canWrite || saving || cnBaseSaving}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event: { target: { value: string } }) => {
+              setCnBaseDraft(event.target.value)
+              setCnBaseError(undefined)
+              setCnBaseNotice(undefined)
+            }}
+          />
+        </label>
+        {cnBaseError !== undefined
+          ? <p className="dsm-workbuddy-cnbase-error" role="alert">{cnBaseError}</p>
+          : null}
+        {cnBaseError === undefined && cnBaseNotice !== undefined
+          ? <p className="dsm-workbuddy-cnbase-notice" role="status">{cnBaseNotice}</p>
+          : null}
+        {/* The Save pair appears only while there is something to save: a
+            permanently visible pair of buttons under a field nobody edited turns
+            a settings row into a form, and the section's own note says the other
+            controls here commit on the click. */}
+        {cnBaseDirty
+          ? <div className="dsm-workbuddy-cnbase-actions">
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-outline"
+                disabled={cnBaseSaving}
+                onClick={() => { setCnBaseDraft(undefined); setCnBaseError(undefined); setCnBaseNotice(undefined) }}
+              >
+                {t('row.poolDiscard')}
+              </button>
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-primary"
+                disabled={cnBaseSaving}
+                onClick={() => { void saveCnBase() }}
+              >
+                {cnBaseSaving ? t('row.poolSaving') : t('row.poolSaved')}
+              </button>
+            </div>
+          : null}
+      </div>
+    )
+
+  /**
+   * The refresh cadence, as a five-option picker.
+   *
+   * It lives in the capability panel because it commits on the click like every
+   * other control there — no Save button. A dropdown rather than a free number
+   * because the offered set IS the validation: the same five values are what the
+   * Host accepts, so the control cannot produce something the Host refuses.
+   *
+   * Placed last among the capability groups: it changes how often the plugin
+   * ASKS, not what it may do, and it is the one control here whose effect is
+   * purely about request volume.
+   */
+  const pollIntervalPreference = (
+    <div className="dsm-workbuddy-prefs">
+      <span className="dsm-workbuddy-pref-hint">{t('row.pollIntervalLead')}</span>
+      <label className="dsm-workbuddy-pref dsm-workbuddy-upstream-pref" title={t('row.pollIntervalHint')}>
+        <span className="dsm-workbuddy-pref-copy">
+          <span className="dsm-workbuddy-pref-label">{t('row.pollIntervalLabel')}</span>
+          <span className="dsm-workbuddy-pref-hint">{t('row.pollIntervalHint')}</span>
+          <select
+            className="dsm-workbuddy-credit-position"
+            value={String(pollIntervalValue())}
+            disabled={!canWrite || saving || poolBusy || pollIntervalBusy}
+            aria-label={t('row.pollIntervalAria')}
+            onChange={(event: { currentTarget: { value: string } }) => {
+              const next = Number(event.currentTarget.value)
+              if (!WORKBUDDY_POLL_INTERVALS_MS.includes(next)) return
+              void changePollInterval(next)
+            }}
+          >
+            <option value={String(60_000)}>{t('row.pollInterval1m')}</option>
+            <option value={String(5 * 60_000)}>{t('row.pollInterval5m')}</option>
+            <option value={String(10 * 60_000)}>{t('row.pollInterval10m')}</option>
+            <option value={String(30 * 60_000)}>{t('row.pollInterval30m')}</option>
+            <option value={String(60 * 60_000)}>{t('row.pollInterval60m')}</option>
+          </select>
+        </span>
+      </label>
+    </div>
+  )
+
   const sidebarPanelPreference = (
-    <label className="dsm-workbuddy-pref" title={t('row.sidebarPanelHint')}>
-      <input
-        type="checkbox"
-        className="dsm-workbuddy-sidebar-panel-check"
-        checked={sidebarPanelSwitchedOn()}
-        disabled={!canWrite || saving || poolBusy || sidebarPanelBusy}
-        onChange={(event: { target: { checked: boolean } }) => {
-          void toggleSidebarPanel(event.target.checked)
-        }}
-      />
-      <span className="dsm-workbuddy-pref-copy">
-        <span className="dsm-workbuddy-pref-label">{t('row.sidebarPanelLabel')}</span>
-        <span className="dsm-workbuddy-pref-hint">{t('row.sidebarPanelHint')}</span>
-      </span>
-    </label>
+    /* Wrapped in `.prefs` like every other group as of 5.20.0. It used to be a
+       bare <label>, which made it the only one of the five blocks that was not a
+       group — so it took the panel's 18px gap as a row rather than as a group,
+       and its own single-row spacing came out different from the four above it. */
+    <div className="dsm-workbuddy-prefs">
+      <span className="dsm-workbuddy-pref-hint">{t('row.sidebarPanelLead')}</span>
+      <label className="dsm-workbuddy-pref" title={t('row.sidebarPanelHint')}>
+        <input
+          type="checkbox"
+          className="dsm-workbuddy-sidebar-panel-check"
+          checked={sidebarPanelSwitchedOn()}
+          disabled={!canWrite || saving || poolBusy || sidebarPanelBusy}
+          onChange={(event: { target: { checked: boolean } }) => {
+            void toggleSidebarPanel(event.target.checked)
+          }}
+        />
+        <span className="dsm-workbuddy-pref-copy">
+          <span className="dsm-workbuddy-pref-label">{t('row.sidebarPanelLabel')}</span>
+          <span className="dsm-workbuddy-pref-hint">{t('row.sidebarPanelHint')}</span>
+        </span>
+      </label>
+    </div>
   )
 
   /**
@@ -2880,6 +3402,7 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
    */
   const channelRejectContinuePreference = (
     <div className="dsm-workbuddy-prefs">
+      <span className="dsm-workbuddy-pref-hint">{t('row.channelRejectHint')}</span>
       <label
         className="dsm-workbuddy-pref dsm-workbuddy-upstream-pref"
         title={t('row.channelRejectContinueHint')}
@@ -2914,17 +3437,69 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     </div>
   )
 
+  /**
+   * ISSUE #213: redact past reasoning from the request.
+   *
+   * Its own group rather than a row inside the channel-reject block, because the
+   * two answer different failures: that switch RESENDS after a refusal, this one
+   * removes the text that gets scanned in the first place. Grouping them would
+   * imply they are alternatives of one feature.
+   */
+  const dropAllThinkingPreference = (
+    <div className="dsm-workbuddy-prefs">
+      <span className="dsm-workbuddy-pref-hint">{t('row.dropAllThinkingLead')}</span>
+      <label
+        className="dsm-workbuddy-pref dsm-workbuddy-upstream-pref"
+        title={t('row.dropAllThinkingHint')}
+      >
+        {/* Only its own class, NOT `dsm-workbuddy-upstream-check`: that class is
+            the contract the upstream-switch suite reads to enumerate "switches
+            that need a reload", and this one takes effect on the next turn. */}
+        <input
+          type="checkbox"
+          className="dsm-workbuddy-drop-thinking-check"
+          checked={dropAllThinkingValue()}
+          disabled={!canWrite || saving || poolBusy || dropAllThinkingBusy}
+          onChange={(event: { target: { checked: boolean } }) => {
+            void toggleUpstreamSwitch('dropAllThinking', event.target.checked)
+          }}
+        />
+        <span className="dsm-workbuddy-pref-copy">
+          <span className="dsm-workbuddy-pref-label">{t('row.dropAllThinkingLabel')}</span>
+          <span className="dsm-workbuddy-pref-hint">{t('row.dropAllThinkingHint')}</span>
+        </span>
+      </label>
+    </div>
+  )
+
   const creditPreferences = (
     <div className="dsm-workbuddy-prefs">
+      {/* Each of the three groups gets a LEAD LINE, and the reason is
+          structural: only the upstream group had one, so the panel read as
+          "a paragraph, a card, then three lists" with the middle list
+          explaining itself and the other two not. The leads are not decoration —
+          each states the ONE thing a user needs before touching the controls
+          under it (what these change / that they need a reload / that this one
+          spends a request). */}
+      <span className="dsm-workbuddy-pref-hint">{t('row.modelToolsHint')}</span>
       {cliBridgePreference}
       {/* The picker row is a property of the switch above it, like the seat
           row is a property of the credits switch: hidden while the route is
           off, where it would configure nothing. */}
       {cliBridgeSwitchedOn() ? cliBridgePickers : null}
       {imageToolPreference}
+      {/* The image-model picker is a property of the image switch ABOVE it, so
+          it renders immediately after that switch — not down with the video
+          pin row. Rendering it beside the VIDEO pin made the image picker read
+          as part of the video group (reported after 5.22.0: "怎么跑到视频的选项
+          了"), because the two neighbours were the video switch and the video
+          pins. The pairing is the explanation: each switch owns the picker that
+          configures it, image first, video second. */}
+      {imageModelPreference}
       {videoToolPreference}
-      {/* Same rule as the CLI pickers above: the pin row is a property of the
-          video switch, so it is hidden while that switch is off. */}
+      {/* Same rule as the image picker above: the pin row is a property of ITS
+          switch, so it is hidden while that switch is off and sits directly
+          under it. */}
       {videoModelPreference}
       {mediaModelsPreference}
       <label
@@ -2950,6 +3525,29 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
           <span className="dsm-workbuddy-pref-hint">{t('row.showCreditsHintInline')}</span>
         </span>
       </label>
+      <label
+        className="dsm-workbuddy-pref"
+        title={t('row.showNewModelsHint')}
+      >
+        {/* A DISTINCT class, not `dsm-workbuddy-pref-check`: the credit-switch
+            suite uses that class as its "the one per-region credit switch"
+            selector, so a second element carrying it would make every
+            single-checkbox selector in that suite resolve wrongly. Same rule
+            the CLI bridge switch follows (see its own comment). */}
+        <input
+          type="checkbox"
+          className="dsm-workbuddy-new-models-check"
+          checked={activeRegionOn ? newModelsShownOn(activeRegion) : false}
+          disabled={!activeRegionOn || togglingNewModels === activeRegion || !canWrite || saving || poolBusy}
+          onChange={(event: { target: { checked: boolean } }) => {
+            void toggleNewModels(activeRegion, event.target.checked)
+          }}
+        />
+        <span className="dsm-workbuddy-pref-copy">
+          <span className="dsm-workbuddy-pref-label">{t('row.showNewModels')}</span>
+          <span className="dsm-workbuddy-pref-hint">{t('row.showNewModelsHintInline')}</span>
+        </span>
+      </label>
       {/* Indented to the checkbox's LABEL (15px box + 10px row gap), not to the
           card edge: the picker is a property of the switch above it, and an
           unindented row would read as a third, unrelated setting. */}
@@ -2970,9 +3568,18 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
     </div>
   )
 
-  const pageHead = pageSurface ? (
-    <div className="dsm-workbuddy-page-head">
-      {backToConversation !== undefined
+  /**
+   * The page header: the sidebar panel's own page, and the Settings section.
+   *
+   * Both are "a page about WorkBuddy" rather than a row in someone else's list,
+   * so both say what this is in one line. They differ in exactly one control:
+   * the sidebar page needs a way back to the conversation, while the Settings
+   * section is inside a dialog the shell closes for you — a back arrow there
+   * would point at a place the reader did not come from.
+   */
+  const pageHead = pageSurface || settingsSurface ? (
+    <div className={settingsSurface ? 'dsm-workbuddy-page-head dsm-workbuddy-settings-head' : 'dsm-workbuddy-page-head'}>
+      {pageSurface && backToConversation !== undefined
         ? (
             <button type="button" className="dsm-workbuddy-page-back" onClick={backToConversation}>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -2982,7 +3589,7 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
             </button>
           )
         : null}
-      <img className="dsm-workbuddy-page-icon" src={WORKBUDDY_PLUGIN_ICON} alt="" />
+      <PluginIcon className="dsm-workbuddy-page-icon" />
       <span className="dsm-workbuddy-page-title">{title}</span>
       <span className="dsm-workbuddy-page-desc">{t('row.desc')}</span>
     </div>
@@ -3029,6 +3636,14 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                   )
                 })}
               </div>
+              {/* What the two cells above ARE, stated once, directly under them.
+                  It used to sit inside the accounts panel — below the section
+                  tabs — where it read as a caption for 「账号 / 模型 / 能力」,
+                  the row that is not what it describes. A description of the
+                  region pair belongs against the region pair; and because it
+                  now lives outside every panel it stays readable from all five
+                  sections instead of disappearing with the first one. */}
+              <p className="dsm-workbuddy-models-summary dsm-workbuddy-tab-hint">{t('row.tabHint')}</p>
               {/* THE CARD'S THREE SECTIONS. Above them, the region pair is the
                   SCOPE (which provider's data this whole panel is about) and
                   scrolls with the content like any other header row. */}
@@ -3109,16 +3724,6 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                    state the user cannot see or change. */
                 hidden={signedIn && panel !== 'accounts'}
               >
-              <p className="dsm-workbuddy-models-summary">{t('row.tabHint')}</p>
-              {/* Its OWN paragraph rather than a clause appended to the hint
-                  above: this one is BOLD and is the only sentence here that
-                  corrects a wrong assumption rather than describing a fact.
-                  Appending it in the same grey run is what let the ×0 tiers
-                  read as "unlimited" in the first place (issue #56's reporter
-                  lost 30 minutes to exactly that reading). */}
-              <p className="dsm-workbuddy-models-summary dsm-workbuddy-free-quota-warn">
-                {t('row.tabFreeQuotaWarn')}
-              </p>
               {!activeRegionOn
                 ? <p className="dsm-workbuddy-tab-off-notice">{t('row.tabOffNotice')}</p>
                 : null}
@@ -3142,14 +3747,19 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                   What remains here is only text the user must ACT on: the
                   re-login hint for a failed region, and the orphaned-choice
                   notice. A region's health at a glance is still on its tab dot. */}
-              {status.status === 'error'
-                || (status.status === 'signed-in' && status.creditsError !== undefined)
-                // A refusal gets its own, specific advice in the panel below;
-                // the generic "sign in again" would contradict it.
-                ? status.status === 'signed-in' && status.credentialRejected === true
-                  ? null
-                  : <p className="dsm-workbuddy-usage-hint">{t('row.reloginHint')}</p>
-                : null}
+              {/* A gate refusal (issue #261) must NOT show "sign back in":
+                  re-authenticating WorkBuddy cannot change the Host header the
+                  Host refused. The dedicated gate block below says what to do. */}
+              {gateRefused !== undefined
+                ? null
+                : status.status === 'error'
+                  || (status.status === 'signed-in' && status.creditsError !== undefined)
+                  // A refusal gets its own, specific advice in the panel below;
+                  // the generic "sign in again" would contradict it.
+                  ? status.status === 'signed-in' && status.credentialRejected === true
+                    ? null
+                    : <p className="dsm-workbuddy-usage-hint">{t('row.reloginHint')}</p>
+                  : null}
               {/* The ACCOUNT-level failures: a rescan whose hides could not be
                   lifted, and an account switch that was refused. This state was
                   already written by both paths but never rendered, so a refused
@@ -3203,6 +3813,40 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                       : null}
                     {status.creditsError === undefined ? null
                       : <p className="dsm-workbuddy-usage-error">{t('row.creditsError', { message: status.creditsError })}</p>}
+                    {/* Credits about to lapse, for the account this region is
+                        USING (issue #263). `status.credits` is the SELECTED
+                        account's billing answer, NOT a region total, so the
+                        banner names it — an unlabelled figure sitting above a
+                        table of several accounts would be read as the pool's.
+
+                        The pool table already warns per member row
+                        (`row.poolCreditSoon`), but an account outside the pool
+                        has no row there, and the pool can be off entirely, so
+                        this is the one place the fact is guaranteed to appear.
+
+                        Keyed off `expiringSoon > 0` only. `nearestExpiryMs` is
+                        the nearest expiry across ALL packages, so it can be
+                        present while nothing is lapsing; a banner built from it
+                        would announce an expiry that costs the user nothing.
+                        This is also the only place a DATE is printed: per-row
+                        warnings stay amount-only by the 5.20.22 decision, and
+                        here it appears once instead of on every row. */}
+                    {status.credits === undefined
+                      || status.credits.expiringSoon <= 0
+                      ? null
+                      : <p className="dsm-workbuddy-expiry" role="status">
+                          <strong>
+                            {t('row.creditExpirySoon', {
+                              accountName: nameOf(status.accountName),
+                              count: formatNumber(status.credits.expiringSoon),
+                            })}
+                          </strong>
+                          {status.credits.nearestExpiryMs === undefined
+                            ? null
+                            : <span className="dsm-workbuddy-expiry-detail">
+                                {t('row.creditExpiryEarliest', { time: formatDate(status.credits.nearestExpiryMs) })}
+                              </span>}
+                        </p>}
                     {status.refreshError === undefined ? null
                       : <p className="dsm-workbuddy-usage-error" role="alert">{t('row.requestFailedHint', { message: status.refreshError })}</p>}
                     {/* The account pool. Rendered only when the Host reports
@@ -3296,6 +3940,13 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                           different kind of section rather than the same one. */}
                       <div className="dsm-workbuddy-models-fold">
                         <div className="dsm-workbuddy-models-head">
+                          {/* NO "已启用 N 个" LINE UNDER THE TITLE (removed on
+                              request). It restated a count the list itself makes
+                              obvious — every row you can see is a row, and the
+                              enabled ones are the unticked ones — so it was a
+                              second line of chrome above the content. The count
+                              is still readable from the rows, and the dirty
+                              marker beside the title is untouched. */}
                           <div>
                             <div className="dsm-workbuddy-models-title-row">
                               <h3 className="dsm-workbuddy-models-title">
@@ -3305,7 +3956,6 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                                   : null}
                               </h3>
                             </div>
-                            <p className="dsm-workbuddy-models-summary">{t('row.modelsSummary', { count: activeEnabledIds.size })}</p>
                           </div>
                           <div className="dsm-workbuddy-models-head-actions">
                             <button
@@ -3316,15 +3966,15 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                             >
                               {busy ? t('row.modelsRefreshing') : t('row.modelsRefresh')}
                             </button>
-                            {/* Two sweeps, by request of the maintainer after
-                                comparing with the sibling `trae` plugin — which
-                                ships the same pair. Both stay ONE model per
-                                request (the route refuses more, and that cap is
-                                what keeps a sweep from being an unaccounted
-                                spend), so the loop lives here rather than in the
-                                Host. The "all" button carries the cost hint: it
-                                covers the models you did NOT enable as well, so
-                                it spends more than the enabled-only run. */}
+                            {/* ONE sweep over the ENABLED models (the
+                                "all models" variant was removed on request: it
+                                spent credits on rows the user had deliberately
+                                not enabled, and the same information is
+                                reachable by enabling a model first). It stays
+                                ONE model per request — the route refuses more,
+                                and that cap is what keeps a sweep from being an
+                                unaccounted spend — so the loop lives here rather
+                                than in the Host. */}
                             <button
                               type="button"
                               className="dsm-btn dsm-btn-outline dsm-workbuddy-models-sweep"
@@ -3334,17 +3984,6 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                             >
                               {sweeping === undefined
                                 ? t('row.modelsTestEnabled')
-                                : t('row.modelsTesting', { done: sweeping.done, total: sweeping.total })}
-                            </button>
-                            <button
-                              type="button"
-                              className="dsm-btn dsm-btn-outline dsm-workbuddy-models-sweep"
-                              disabled={busy || sweeping !== undefined || visibleModels.length === 0}
-                              title={t('row.modelsTestAllHint')}
-                              onClick={sweepAllModels}
-                            >
-                              {sweeping === undefined
-                                ? t('row.modelsTestAll')
                                 : t('row.modelsTesting', { done: sweeping.done, total: sweeping.total })}
                             </button>
                             {/* Speed sweep (issue #92). A separate button from the
@@ -3381,6 +4020,18 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                       <div className="dsm-workbuddy-model-list">
                         {visibleModels.map(model => (
                           <div className={`dsm-workbuddy-model${activeEnabledIds.has(model.id) ? '' : ' dsm-workbuddy-model-disabled'}`} key={model.id}>
+                            {/* THREE LINES PER MODEL (requested) — the name,
+                                its switches, and the facts/actions.
+                                It was two: one line carrying the checkbox, the
+                                name, both switches, the budget select and two
+                                buttons, then a line of metadata. In the 564px
+                                Settings column that first line wrapped onto a
+                                second one anyway, so the row was already three
+                                lines tall — just broken at an arbitrary point,
+                                with the budget select sometimes starting a line
+                                of its own. Making the break explicit means each
+                                line is a UNIT a reader can scan: what the model
+                                is, how it behaves, what it costs. */}
                             <div className="dsm-workbuddy-model-head">
                               <label className="dsm-workbuddy-model-enabled">
                                 <input
@@ -3416,6 +4067,18 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                                   {busyIcon(busyLevels[model.id], uiLanguage())}
                                 </span>
                               </label>
+                              {/* LINE 1, RIGHT HALF — the model's own
+                                  behaviour: what it accepts, what it thinks at,
+                                  and how much of its window it may use. It used
+                                  to be a line of its own (line 2), which pushed
+                                  the row to THREE lines and left the whole right
+                                  side of line 1 empty. Sharing line 1 with the
+                                  name costs nothing: the name is the only thing
+                                  that grows, and it already ellipsizes.
+                                  The actions (test / speed) stay on LINE 2 with
+                                  the facts, because they act on the model
+                                  rather than configure it. */}
+                              <div className="dsm-workbuddy-model-controls">
                               <label
                                 className="dsm-workbuddy-model-image"
                                 title={imageCheckboxHint(model, t)}
@@ -3445,96 +4108,59 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                                     looks saved but cannot take effect (issue #83). */}
                                 {offBlocked(model) ? <span className="dsm-workbuddy-model-off-flag">{t('row.modelOffRefused')}</span> : null}
                               </label>
-                              <fieldset className="dsm-workbuddy-context-budget" aria-label={t('row.contextBudget')}>
-                                {model.nativeContextWindow > 200_000
-                                  ? <label>
-                                      <input
-                                        type="radio"
-                                        name={`context-${model.id}`}
-                                        checked={(activeContextBudgets[model.id] ?? 200_000) === 200_000}
-                                        disabled={!canWrite || saving}
-                                        onChange={() => { setContextBudget(model.id, 200_000) }}
-                                      />
-                                      <span>200K</span>
-                                    </label>
-                                  : null}
-                                {/* Half-meg tier. Gated on `> 500_000` rather than
-                                    `> 200_000` so it never offers a cap ABOVE a
-                                    model's real window: a 192K model (hy3) and a
-                                    300K one would otherwise get a button that
-                                    silently lowers nothing and misrepresents the
-                                    window. The upstream ladder is 300K/600K/960K
-                                    or 1M, so 500K is a deliberate convenience
-                                    point, not an upstream limit — hence a plain
-                                    literal here, like the 200K label above.
-                                    Unchecked with no stored budget, which is what
-                                    `=== 500_000` gives for `undefined`; the `??
-                                    200_000` default belongs to the 200K tier
-                                    only. */}
-                                {model.nativeContextWindow > 500_000
-                                  ? <label>
-                                      <input
-                                        type="radio"
-                                        name={`context-${model.id}`}
-                                        checked={activeContextBudgets[model.id] === 500_000}
-                                        disabled={!canWrite || saving}
-                                        onChange={() => { setContextBudget(model.id, 500_000) }}
-                                      />
-                                      <span>500K</span>
-                                    </label>
-                                  : null}
-                                <label>
-                                  <input
-                                    type="radio"
-                                    name={`context-${model.id}`}
-                                    checked={model.nativeContextWindow <= 200_000 || activeContextBudgets[model.id] === model.nativeContextWindow}
-                                    disabled={model.nativeContextWindow <= 200_000 || !canWrite || saving}
-                                    onChange={() => { setContextBudget(model.id, model.nativeContextWindow) }}
-                                  />
-                                  <span>{formatCapacity(model.nativeContextWindow, t('row.modelUnknown'))}</span>
-                                </label>
-                              </fieldset>
-                                <div className="dsm-workbuddy-model-actions-buttons">
-                                {/* Test button. Deliberately NOT gated on `canWrite`
-                                    or `saving`: a probe writes no settings, so it
-                                    works on a read-only card and while a save is
-                                    in flight. It IS gated on being signed in,
-                                    because without a credential the only possible
-                                    answer is "rejected".
+                              {/* ONE SELECT, NOT A ROW OF RADIOS (requested).
+                                  It was three radios — 200K / 500K / native —
+                                  wrapping to a second line on a narrow column
+                                  and reading as three independent switches when
+                                  they are one choice.
 
-                                    It sends a REAL-VOLUME request (see
-                                    DEFAULT_PROBE_INPUT_TOKENS in src/probe.ts), because
-                                    the upstream's 6004 throttle fires on request
-                                    size: a tiny probe would report "usable" while
-                                    every real request in a long conversation is
-                                    refused. That also means it costs real
-                                    credits, so it is per-model and manual only —
-                                    there is deliberately no batch button. */}
-                                <button
-                                  type="button"
-                                  className="dsm-btn dsm-btn-outline dsm-workbuddy-model-probe"
-                                  disabled={probing[model.id] === true || status.status !== 'signed-in'}
-                                  title={t('row.probeHint')}
-                                  onClick={() => { void probeModels([model.id]) }}
-                                >
-                                  {probing[model.id] === true ? t('row.probing') : t('row.probe')}
-                                </button>
-                                {/* Speed, beside availability (issue #92). Its own
-                                    button because the two answers are about
-                                    different things: a model can be perfectly
-                                    available and half the speed of its
-                                    neighbour at the same credit multiplier. */}
-                                <button
-                                  type="button"
-                                  className="dsm-btn dsm-btn-outline dsm-workbuddy-model-probe"
-                                  disabled={tpsProbing[model.id] === true || status.status !== 'signed-in'}
-                                  title={t('row.tpsHint')}
-                                  onClick={() => { void measureTpsFor([model.id]) }}
-                                >
-                                  {tpsProbing[model.id] === true ? t('row.tpsMeasuring') : t('row.tpsMeasure')}
-                                </button>
-                                </div>
+                                  THE CORRECTNESS RULE IS UNCHANGED (issue #215).
+                                  The selected option is still computed from
+                                  `effectiveContextBudget()` — the same function
+                                  the backend's window is derived from — so the
+                                  control cannot claim a cap the host did not
+                                  take. Only the SHAPE changed: three clickable
+                                  targets became one, and the tiers stay exactly
+                                  the ones the model can actually use. */}
+                              <select
+                                className="dsm-workbuddy-context-budget"
+                                aria-label={t('row.contextBudget')}
+                                value={String(effectiveContextBudget(model.nativeContextWindow, activeContextBudgets[model.id]))}
+                                disabled={!canWrite || saving}
+                                onChange={event => {
+                                  const picked = Number(event.target.value)
+                                  // Native is stored as `undefined`, not as the
+                                  // window's number: storing the number would
+                                  // stop following the model if the upstream
+                                  // raises its window, and would make "native"
+                                  // indistinguishable from a cap that happens to
+                                  // equal it.
+                                  setContextBudget(model.id, picked === model.nativeContextWindow ? undefined : picked)
+                                }}
+                              >
+                                {/* Tiers are gated on the model's REAL window so
+                                    an option above it is never offered: a 192K
+                                    model would otherwise show a 500K choice that
+                                    silently lowers nothing. Same gates as the
+                                    radios had. */}
+                                {model.nativeContextWindow > 200_000
+                                  ? <option value={200_000}>200K</option>
+                                  : null}
+                                {model.nativeContextWindow > 500_000
+                                  ? <option value={500_000}>500K</option>
+                                  : null}
+                                <option value={model.nativeContextWindow}>
+                                  {formatCapacity(model.nativeContextWindow, t('row.modelUnknown'))}
+                                </option>
+                              </select>
                               </div>
+                            </div>
+                              {/* LINE 2 — what the model IS (window, output
+                                  ceiling, thinking tier) on the left, and what
+                                  an operator can DO to it on the right. The
+                                  buttons act on the model rather than configure
+                                  it, so they belong beside its facts rather than
+                                  beside its switches. */}
                               <div className="dsm-workbuddy-model-details">
                                 <div className="dsm-workbuddy-model-meta">
                                   <span>{t('row.modelContext', { context: formatCapacity(model.nativeContextWindow, t('row.modelUnknown')) })}</span>
@@ -3607,6 +4233,46 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                                       </label>
                                     )
                                   })()}
+                                </div>
+                                <div className="dsm-workbuddy-model-actions-buttons">
+                                {/* Test button. Deliberately NOT gated on `canWrite`
+                                    or `saving`: a probe writes no settings, so it
+                                    works on a read-only card and while a save is
+                                    in flight. It IS gated on being signed in,
+                                    because without a credential the only possible
+                                    answer is "rejected".
+
+                                    It sends a REAL-VOLUME request (see
+                                    DEFAULT_PROBE_INPUT_TOKENS in src/probe.ts), because
+                                    the upstream's 6004 throttle fires on request
+                                    size: a tiny probe would report "usable" while
+                                    every real request in a long conversation is
+                                    refused. That also means it costs real
+                                    credits, so it is per-model and manual only —
+                                    there is deliberately no batch button. */}
+                                <button
+                                  type="button"
+                                  className="dsm-btn dsm-btn-outline dsm-workbuddy-model-probe"
+                                  disabled={probing[model.id] === true || status.status !== 'signed-in'}
+                                  title={t('row.probeHint')}
+                                  onClick={() => { void probeModels([model.id]) }}
+                                >
+                                  {probing[model.id] === true ? t('row.probing') : t('row.probe')}
+                                </button>
+                                {/* Speed, beside availability (issue #92). Its own
+                                    button because the two answers are about
+                                    different things: a model can be perfectly
+                                    available and half the speed of its
+                                    neighbour at the same credit multiplier. */}
+                                <button
+                                  type="button"
+                                  className="dsm-btn dsm-btn-outline dsm-workbuddy-model-probe"
+                                  disabled={tpsProbing[model.id] === true || status.status !== 'signed-in'}
+                                  title={t('row.tpsHint')}
+                                  onClick={() => { void measureTpsFor([model.id]) }}
+                                >
+                                  {tpsProbing[model.id] === true ? t('row.tpsMeasuring') : t('row.tpsMeasure')}
+                                </button>
                                 </div>
                               </div>
                               {(() => {
@@ -3691,10 +4357,28 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                 hidden={signedIn && panel !== 'capabilities'}
               >
                 <p className="dsm-workbuddy-panel-note">{t('row.panelCapabilitiesHint')}</p>
+                {/* The CN gateway override, first: it is the only control here
+                    that a user reaches for when NOTHING works, and burying it
+                    under four switches is how the reporter of issue #220 spent a
+                    day on the wrong layer. */}
+                {cnBasePreference}
                 {creditPreferences}
                 {upstreamSwitches}
                 {channelRejectContinuePreference}
+                {dropAllThinkingPreference}
                 {sidebarPanelPreference}
+                {pollIntervalPreference}
+                {/* WHAT THE PLUGIN LOOKS LIKE, as opposed to what it may do.
+                    It lives in this panel rather than under 「更多设置」 because it
+                    applies on the click with no Save button — the same contract as
+                    the four switches above, and the opposite of the account pool's
+                    settings block, whose note promises 「点保存才生效」.
+                    Wrapped in `.prefs` so it takes the panel's group gap like every
+                    other group instead of reading as a stray row. */}
+                <div className="dsm-workbuddy-prefs">
+                  <span className="dsm-workbuddy-pref-hint">{t('row.iconStyleLead')}</span>
+                  <IconStylePreference t={t} />
+                </div>
               </div>
               {/* DIAGNOSTICS — the third section, and the one that earns its tab
                   by holding nothing the other two already say: the facts a bug
@@ -3727,6 +4411,27 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                               : status.domain}
                           </span>
                         </div>
+                        {/* WHICH GATEWAY IS ACTUALLY IN FORCE (issue #220).
+                            The row reports the RESOLVED value, not the saved
+                            string: a saved value that failed validation still
+                            routes to the built-in gateway, and a diagnostics
+                            panel that echoed the unvalidated text would tell a
+                            user their override is live when it is not. Only on
+                            the CN tab — the international gateways follow the
+                            credential's brand and have no override. */}
+                        {status.region === 'cn'
+                          ? <div className="dsm-workbuddy-diag-row">
+                              <span className="dsm-workbuddy-diag-label">{t('row.diagCnBase')}</span>
+                              <span className="dsm-workbuddy-diag-value dsm-workbuddy-diag-mono">
+                                {(() => {
+                                  const resolved = resolveCnGateway(regionCnBaseOf(settingsScope?.getSnapshot().value, 'cn'))
+                                  return resolved.ok && resolved.overridden
+                                    ? resolved.base
+                                    : t('row.diagCnBaseDefault')
+                                })()}
+                              </span>
+                            </div>
+                          : null}
                         <div className="dsm-workbuddy-diag-row">
                           <span className="dsm-workbuddy-diag-label">{t('row.diagAccount')}</span>
                           <span className="dsm-workbuddy-diag-value">{nameOf(status.accountName)}</span>
@@ -3859,7 +4564,41 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                     {searched.length > 0 ? <SearchedPaths items={searched} t={t} /> : null}
                   </>
                 : null}
-              {status.status === 'error'
+              {/* Issue #261: the Host's loopback gate refused this card's own
+                  request. Rendered as a card-level block that is INDEPENDENT of
+                  `status.status === 'error'`, so it also shows when a refresh
+                  was refused while a healthy snapshot is still on screen (that
+                  path writes `refreshError`, not the error variant). The generic
+                  advice below — "sign back in", "the local service may have just
+                  restarted" — is false for this cause, so the error block is
+                  suppressed while this one is up. */}
+              {gateRefused === undefined
+                ? null
+                : <div className="dsm-workbuddy-usage-error-block">
+                    <p className="dsm-workbuddy-usage-error" role="alert">
+                      <strong>{t('row.usageGateRefusedTitle')}</strong>
+                    </p>
+                    <p className="dsm-workbuddy-usage-hint">
+                      {t(gateRefused === 'host-not-trusted'
+                        ? 'row.usageGateHostRefused'
+                        : 'row.usageGateOriginRefused')}
+                    </p>
+                    {/* The automatic retry (issue #170) will poll anyway, but a
+                        user who just fixed their proxy/reverse-proxy deployment
+                        wants an immediate answer, not a 3-second backoff. Same
+                        button the generic error block offers. */}
+                    <button
+                      type="button"
+                      className="dsm-btn dsm-btn-outline"
+                      onClick={() => {
+                        statusRetries.current = 0
+                        void refreshUsage(activeRegion)
+                      }}
+                    >
+                      {t('row.usageRetry')}
+                    </button>
+                  </div>}
+              {status.status === 'error' && gateRefused === undefined
                 ? <div className="dsm-workbuddy-usage-error-block">
                     <p className="dsm-workbuddy-usage-error" role="alert">
                       {t('row.usageErrorHint', {
@@ -3882,9 +4621,9 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
           </CardBodyBoundary>
   )
 
-  if (pageSurface) {
+  if (pageSurface || settingsSurface) {
     return (
-      <div className="dsm-workbuddy-page">
+      <div className={settingsSurface ? 'dsm-workbuddy-page dsm-workbuddy-settings' : 'dsm-workbuddy-page'} ref={page => { if (page !== null) requestAnimationFrame(() => { updateStickyTabs(page) }) }} onScroll={event => { updateStickyTabs(event.currentTarget) }}>
         {pageHead}
         <div className="dsm-workbuddy-page-body">{cardBody}</div>
       </div>
@@ -3900,7 +4639,7 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
         aria-label={`${t(open ? 'row.collapse' : 'row.expand')}: ${title}`}
         onClick={() => { setCardOpen(!cardOpen) }}
       >
-        <img className="dsm-plugin-card-icon" src={WORKBUDDY_PLUGIN_ICON} alt="" />
+        <PluginIcon className="dsm-plugin-card-icon" />
         <span className="dsm-plugin-card-head">
           <span className="dsm-plugin-card-title">{title}</span>
           <span className="dsm-plugin-card-description">{t('row.desc')}</span>
